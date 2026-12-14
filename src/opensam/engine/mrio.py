@@ -193,8 +193,19 @@ def solve_mrio_spillovers(
     if direct_output_usd <= 0.0:
         return []
 
-    clean_origin = [str(f).strip().zfill(5) for f in origin_fips if not str(f).strip().zfill(5).endswith("000")]
-    clean_extra = [str(f).strip().zfill(5) for f in mrio_fips if not str(f).strip().zfill(5).endswith("000")]
+    def _normalize_mrio_fips(raw_list: Sequence[str]) -> list[str]:
+        out: list[str] = []
+        for f in raw_list:
+            code = str(f).strip().zfill(5)
+            if code == "11000":
+                # DC is a single-county jurisdiction (11000 == 11001)
+                out.append("11001")
+            elif not code.endswith("000"):
+                out.append(code)
+        return list(dict.fromkeys(out))
+
+    clean_origin = _normalize_mrio_fips(origin_fips)
+    clean_extra = [f for f in _normalize_mrio_fips(mrio_fips) if f not in set(clean_origin)]
 
     if not clean_origin or not clean_extra:
         return []
@@ -202,6 +213,10 @@ def solve_mrio_spillovers(
     all_fips = list(dict.fromkeys([*clean_origin, *clean_extra]))
     if len(all_fips) < 2:
         return []
+
+    # Dynamically load all states represented in all_fips (supports intra-state & cross-state MRIO)
+    if hasattr(regionalizer, "ensure_states_loaded"):
+        regionalizer.ensure_states_loaded(all_fips)
 
     origin_set = set(clean_origin)
     mrio_data = regionalizer.build_mrio_trade_shares(all_fips, beta_scale=beta_scale)

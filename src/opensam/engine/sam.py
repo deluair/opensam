@@ -25,7 +25,9 @@ Key methodological features:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -35,21 +37,29 @@ from opensam.engine.decomposition import (
     run_monte_carlo_uq,
 )
 from opensam.engine.environment import EnvironmentSatellite
-from opensam.engine.fiscal import estimate_fiscal_impact, get_state_tax_profile
+from opensam.engine.fiscal import (
+    estimate_fiscal_impact,
+    get_state_tax_profile,
+    state_abbr_from_fips,
+)
+from opensam.engine.margins import get_margin_split, unmargin_purchaser_shock
 from opensam.engine.mrio import solve_mrio_spillovers
 from opensam.engine.regionalize import (
+    STATE_FIPS_TO_ABBR,
     Regionalizer,
     RegionalModelData,
     _spectral_radius_nonneg,
     get_regionalizer,
 )
 from opensam.schemas import (
+    CountySpillover,
     ImpactBreakdown,
     RPCMethod,
     RPCMethodComparison,
     SectorImpact,
     ShockRequest,
     ShockResult,
+    SupplyChainPath,
 )
 
 # Canonical 9 ACS 5-Year 2024 household income brackets
@@ -322,12 +332,45 @@ class RegionalSAMEngine:
             env_satellite if env_satellite is not None else EnvironmentSatellite()
         )
         self._sam_cache: dict[tuple[tuple[str, ...], RPCMethod, float, float], ClosedSAMSystem] = {}
-        self._suppression_shares: dict[str, float] | None = None
+        self._suppression_shares_by_state: dict[str, dict[str, float]] = {}
 
-    def _get_suppression_shares(self) -> dict[str, float]:
-        if self._suppression_shares is None:
-            self._suppression_shares = load_county_suppression_shares()
-        return self._suppression_shares
+    def _get_suppression_shares(
+        self,
+        fips_list: Sequence[str] | None = None,
+    ) -> dict[str, float]:
+        """Load and cache county pre-LP suppression shares dynamically for target state(s)."""
+        if not fips_list:
+            target_states = ["NC"]
+        else:
+            target_states = []
+            for f in fips_list:
+                st = STATE_FIPS_TO_ABBR.get(str(f).strip().zfill(5)[:2])
+                if st and st not in target_states:
+                    target_states.append(st)
+            if not target_states:
+                target_states = ["NC"]
+
+        merged: dict[str, float] = {}
+        for st in target_states:
+            cached = self._suppression_shares_by_state.get(st)
+            if cached is None:
+                report_p = self.regionalizer.get_state_report_path(st)
+                ind_p = self.regionalizer.get_state_industry_path(st)
+                if report_p is not None and ind_p is not None:
+                    cached = load_county_suppression_shares(
+                        report_path=report_p,
+                        county_industry_path=ind_p,
+                    )
+                elif ind_p is not None:
+                    cached = load_county_suppression_shares(
+                        report_path=ind_p.parent / f"county_unsuppress_report_{st.lower()}.json",
+                        county_industry_path=ind_p,
+                    )
+                else:
+                    cached = load_county_suppression_shares() if st == "NC" else {}
+                self._suppression_shares_by_state[st] = cached
+            merged.update(cached)
+        return merged
 
     def get_closed_sam(
         self,
@@ -379,6 +422,26 @@ class RegionalSAMEngine:
         x_total = x_direct + x_indirect + x_induced
         return x_direct, x_indirect, x_induced, x_total, h_sam
 
+    def _solve_multi_sector_vectors(
+        self,
+        system: ClosedSAMSystem,
+        x_direct: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Solve closed SAM for a multi-sector direct output vector (e.g. margined bill of goods)."""
+        model = system.model
+        n = len(model.codes)
+
+        x_type_i = np.maximum(model.L_type_i @ x_direct, x_direct)
+        x_indirect = np.maximum(x_type_i - x_direct, 0.0)
+
+        z_sam = system.M_sam[:, :n] @ x_direct
+        x_sam_raw = np.maximum(z_sam[:n], x_type_i)
+        h_sam = np.maximum(z_sam[n:], 0.0)
+
+        x_induced = np.maximum(x_sam_raw - x_type_i, 0.0)
+        x_total = x_direct + x_indirect + x_induced
+        return x_direct, x_indirect, x_induced, x_total, h_sam
+
     def _build_rpc_comparison(
         self,
         fips_list: list[str],
@@ -386,9 +449,12 @@ class RegionalSAMEngine:
         shock_type: str,
         amount: float,
         flq_delta: float,
+        *,
+        margin_legs: list[tuple[str, float, str]] | None = None,
     ) -> list[RPCMethodComparison]:
         """Compare gravity, FLQ, AFLQ, and SLQ side-by-side for the same regional shock."""
         comparisons: list[RPCMethodComparison] = []
+        is_margined = margin_legs is not None and len(margin_legs) > 1
         for method in ALL_RPC_METHODS:
             sys_m = self.get_closed_sam(
                 fips_list,
@@ -398,8 +464,14 @@ class RegionalSAMEngine:
             )
             m = sys_m.model
             idx = m.sector_index(sector_code)
-            dir_out = _resolve_direct_output_usd(m, idx, shock_type, amount)
-            x_dir, x_ind, _x_inc, x_tot, _ = self._solve_core_vectors(sys_m, idx, dir_out)
+            if is_margined and margin_legs is not None:
+                x_dir_in = np.zeros(len(m.codes), dtype=np.float64)
+                for leg_code, leg_usd, _ in margin_legs:
+                    x_dir_in[m.sector_index(leg_code)] += float(leg_usd)
+                x_dir, x_ind, _x_inc, x_tot, _ = self._solve_multi_sector_vectors(sys_m, x_dir_in)
+            else:
+                dir_out = _resolve_direct_output_usd(m, idx, shock_type, amount)
+                x_dir, x_ind, _x_inc, x_tot, _ = self._solve_core_vectors(sys_m, idx, dir_out)
 
             dir_bd = _impact_breakdown(x_dir, m)
             ind_bd = _impact_breakdown(x_ind, m)
@@ -423,6 +495,91 @@ class RegionalSAMEngine:
             )
         return comparisons
 
+    def _extract_margined_paths(
+        self,
+        model: RegionalModelData,
+        margin_legs: list[tuple[str, float, str]],
+        total_indirect_usd: float,
+        *,
+        top_k: int = 12,
+    ) -> list[SupplyChainPath]:
+        """Combine Defourny-Thorbecke SPA paths across producer + margin legs."""
+        if total_indirect_usd <= 1e-6:
+            return []
+        combined: list[SupplyChainPath] = []
+        for leg_code, leg_usd, _ in margin_legs:
+            if leg_usd <= 0.0:
+                continue
+            leg_idx = model.sector_index(leg_code)
+            leg_paths = extract_supply_chain_paths(
+                model.A_reg,
+                direct_idx=leg_idx,
+                direct_output_usd=float(leg_usd),
+                sector_codes=model.codes,
+                sector_names=model.sector_names,
+                L_type_i=model.L_type_i,
+                top_k=top_k,
+            )
+            for p in leg_paths:
+                combined.append(
+                    SupplyChainPath(
+                        tier=p.tier,
+                        path_codes=p.path_codes,
+                        path_names=p.path_names,
+                        output_usd=p.output_usd,
+                        share_of_indirect_pct=100.0 * p.output_usd / total_indirect_usd,
+                    )
+                )
+        combined.sort(key=lambda p: p.output_usd, reverse=True)
+        return combined[:top_k]
+
+    def _solve_margined_mrio(
+        self,
+        model: RegionalModelData,
+        mrio_fips: list[str],
+        margin_legs: list[tuple[str, float, str]],
+    ) -> list[CountySpillover]:
+        """Superpose coupled MRIO spillovers across producer + trade/freight margin legs."""
+        acc: dict[str, dict[str, Any]] = {}
+        order: list[str] = []
+        for leg_code, leg_usd, _ in margin_legs:
+            if leg_usd <= 0.0:
+                continue
+            leg_spills = solve_mrio_spillovers(
+                self.regionalizer,
+                origin_fips=model.fips_list,
+                mrio_fips=mrio_fips,
+                sector_code=leg_code,
+                direct_output_usd=float(leg_usd),
+                beta_scale=model.beta_scale,
+                county_model_getter=lambda f: self.get_closed_sam([f], rpc_method="gravity").model,
+                propensity_getter=lambda m_c: compute_9bracket_household_closure(
+                    m_c
+                ).weighted_gross_pce_propensity,
+            )
+            for sp in leg_spills:
+                if sp.fips not in acc:
+                    order.append(sp.fips)
+                    acc[sp.fips] = {
+                        "fips": sp.fips,
+                        "name": sp.name,
+                        "is_origin": sp.is_origin,
+                        "output": 0.0,
+                        "employment": 0.0,
+                        "labor_income": 0.0,
+                        "value_added": 0.0,
+                        "via_supply_chain_output": 0.0,
+                        "via_commuting_output": 0.0,
+                    }
+                rec = acc[sp.fips]
+                rec["output"] += sp.output
+                rec["employment"] += sp.employment
+                rec["labor_income"] += sp.labor_income
+                rec["value_added"] += sp.value_added
+                rec["via_supply_chain_output"] += sp.via_supply_chain_output
+                rec["via_commuting_output"] += sp.via_commuting_output
+        return [CountySpillover(**acc[f]) for f in order]
+
     def solve_shock(self, request: ShockRequest, *, top_n: int = 15) -> ShockResult:
         """Solve a complete regional 9-bracket SAM economic impact shock."""
         system = self.get_closed_sam(
@@ -435,12 +592,63 @@ class RegionalSAMEngine:
         hh = system.household_closure
         idx = model.sector_index(request.sector_code)
 
-        direct_output_usd = _resolve_direct_output_usd(
-            model, idx, request.shock_type, request.amount
-        )
-        x_direct, x_indirect, x_induced, x_total, h_sam = self._solve_core_vectors(
-            system, idx, direct_output_usd
-        )
+        margin_applied: dict[str, Any] | None = None
+        margin_legs: list[tuple[str, float, str]] = []
+        is_margined = False
+
+        if request.price_basis == "purchaser" and request.shock_type == "output":
+            split = get_margin_split(
+                request.sector_code,
+                demand_channel=request.demand_channel,
+            )
+            margin_legs = unmargin_purchaser_shock(
+                request.sector_code,
+                request.amount,
+                demand_channel=request.demand_channel,
+            )
+            is_margined = len(margin_legs) > 1
+            margin_applied = {
+                "applied": is_margined,
+                "sector_code": split.code,
+                "sector_name": split.name,
+                "demand_channel": split.demand_channel,
+                "requested_channel": request.demand_channel,
+                "purchaser_usd": float(request.amount),
+                "producer_share": float(split.producer_share),
+                "total_margin_share": float(split.total_margin_share),
+                "wholesale_share": float(split.wholesale_share),
+                "retail_share": float(split.retail_share),
+                "transport_share": float(split.transport_share),
+                "wholesale_sector_code": split.wholesale_sector_code,
+                "retail_sector_code": split.retail_sector_code,
+                "source": split.source,
+                "legs": [
+                    {
+                        "sector_code": leg_code,
+                        "sector_name": model.sector_names[model.sector_index(leg_code)],
+                        "component": comp_label,
+                        "amount_usd": float(leg_usd),
+                        "share": float(leg_usd / request.amount) if request.amount > 0.0 else 0.0,
+                    }
+                    for leg_code, leg_usd, comp_label in margin_legs
+                ],
+            }
+
+        if is_margined:
+            direct_output_usd = float(request.amount)
+            x_dir_in = np.zeros(len(model.codes), dtype=np.float64)
+            for leg_code, leg_usd, _ in margin_legs:
+                x_dir_in[model.sector_index(leg_code)] += float(leg_usd)
+            x_direct, x_indirect, x_induced, x_total, h_sam = self._solve_multi_sector_vectors(
+                system, x_dir_in
+            )
+        else:
+            direct_output_usd = _resolve_direct_output_usd(
+                model, idx, request.shock_type, request.amount
+            )
+            x_direct, x_indirect, x_induced, x_total, h_sam = self._solve_core_vectors(
+                system, idx, direct_output_usd
+            )
 
         direct_bd = _impact_breakdown(x_direct, model)
         indirect_bd = _impact_breakdown(x_indirect, model)
@@ -478,7 +686,11 @@ class RegionalSAMEngine:
             total_bd.value_added / direct_bd.value_added if direct_bd.value_added > 0.0 else 0.0
         )
 
-        # Fiscal Impact (50 States + DC + County BEA CAINC5N + Induced Household PCE)
+        # Fiscal Impact (50 States + DC resolved dynamically from fips[0][:2])
+        try:
+            fiscal_state_abbr = state_abbr_from_fips(model.fips_list[0])
+        except ValueError:
+            fiscal_state_abbr = model.state_abbr
         total_topi_usd = float(np.dot(x_total, model.topi_per_output))
         induced_hh_spending_usd = float(np.dot(hh.gross_pce_propensity, h_sam))
         med_inc_ratio = (
@@ -491,7 +703,7 @@ class RegionalSAMEngine:
             total_va_usd=total_bd.value_added,
             total_topi_usd=total_topi_usd,
             total_output_usd=total_bd.output,
-            state_abbr=model.state_abbr,
+            state_abbr=fiscal_state_abbr,
             effective_social_ins_rate=model.effective_social_ins_rate,
             household_spending_usd=induced_hh_spending_usd,
             county_median_income_ratio=med_inc_ratio,
@@ -510,8 +722,14 @@ class RegionalSAMEngine:
         )
 
         # Structural Path Analysis (Defourny & Thorbecke 1984)
-        supply_chain_paths = (
-            extract_supply_chain_paths(
+        if not request.include_paths:
+            supply_chain_paths: list[SupplyChainPath] = []
+        elif is_margined:
+            supply_chain_paths = self._extract_margined_paths(
+                model, margin_legs, indirect_bd.output, top_k=12
+            )
+        else:
+            supply_chain_paths = extract_supply_chain_paths(
                 model.A_reg,
                 direct_idx=idx,
                 direct_output_usd=direct_output_usd,
@@ -520,11 +738,8 @@ class RegionalSAMEngine:
                 L_type_i=model.L_type_i,
                 top_k=12,
             )
-            if request.include_paths
-            else []
-        )
 
-        # Monte Carlo 90% Uncertainty Quantification
+        # Monte Carlo 90% Uncertainty Quantification (dynamically loaded for target state(s))
         uncertainty_band = (
             run_monte_carlo_uq(
                 self.regionalizer,
@@ -533,15 +748,19 @@ class RegionalSAMEngine:
                 direct_output_usd=direct_output_usd,
                 eff_consumption_row=hh.eff_consumption_row,
                 n_draws=request.mc_draws,
-                suppression_shares=self._get_suppression_shares(),
+                suppression_shares=self._get_suppression_shares(model.constituent_fips),
             )
             if request.include_uncertainty
             else None
         )
 
-        # Coupled Multi-Regional Input-Output (MRIO) Spillovers
-        mrio_spillovers = (
-            solve_mrio_spillovers(
+        # Coupled Multi-Regional Input-Output (MRIO) Spillovers (intra-state or cross-state)
+        if not (request.include_mrio and len(request.mrio_fips) > 0):
+            mrio_spillovers: list[CountySpillover] = []
+        elif is_margined:
+            mrio_spillovers = self._solve_margined_mrio(model, request.mrio_fips, margin_legs)
+        else:
+            mrio_spillovers = solve_mrio_spillovers(
                 self.regionalizer,
                 origin_fips=model.fips_list,
                 mrio_fips=request.mrio_fips,
@@ -553,9 +772,6 @@ class RegionalSAMEngine:
                     m_c
                 ).weighted_gross_pce_propensity,
             )
-            if request.include_mrio and len(request.mrio_fips) > 0
-            else []
-        )
 
         # 4-Method RPC Comparison (gravity, FLQ, AFLQ, SLQ)
         rpc_comparison = self._build_rpc_comparison(
@@ -564,6 +780,7 @@ class RegionalSAMEngine:
             request.shock_type,
             request.amount,
             request.flq_delta,
+            margin_legs=margin_legs if is_margined else None,
         )
 
         # Top affected sectors sorted by total output
@@ -594,8 +811,10 @@ class RegionalSAMEngine:
         vintages["fiscal"] = "Tax Foundation 2025 + BEA CAINC5N 2025 + IRS SOI 2024"
         if env_impact is not None:
             vintages["environment"] = "US EPA USEEIO v1.3.0 (2022 USD -> 2025 USD)"
+        if is_margined:
+            vintages["margins"] = "BEA 2017 Benchmark Detail Use Tables (PUR vs PRO)"
 
-        return ShockResult(
+        result = ShockResult(
             region_fips=list(model.fips_list),
             region_name=model.region_name,
             sector_code=model.codes[idx],
@@ -623,7 +842,29 @@ class RegionalSAMEngine:
             top_sectors=top_sectors,
             mrio_spillovers=mrio_spillovers,
             data_vintages=vintages,
+            price_basis=request.price_basis,
+            margin_applied=margin_applied,
+            supply_constrained=None,
         )
+
+        # Optional CGE-Lite Supply-Constrained Crowding-Out (Bartik 2012; Partridge & Rickman 2010)
+        if request.apply_crowding_out:
+            from opensam.engine.dynamic import (
+                CrowdingOutConfig,
+                apply_supply_constraint,
+            )
+
+            constrained = apply_supply_constraint(
+                result,
+                model,
+                CrowdingOutConfig(unemployment_rate=request.unemployment_rate),
+            )
+            result.supply_constrained = constrained.model_dump()
+            result.data_vintages["crowding_out"] = (
+                "CGE-Lite Supply-Constrained SAM (Bartik 2012; Partridge & Rickman 2010)"
+            )
+
+        return result
 
     solve = solve_shock
 

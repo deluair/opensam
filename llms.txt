@@ -1,6 +1,6 @@
 # OpenSAM
 
-> Clean-room open-source US regional Input-Output & Social Accounting Matrix (SAM) engine built exclusively on public federal accounts (BEA 402-sector I-O RAS-updated to 2025, BLS QCEW 2025, Census CBP/LODES8/ACS, US EPA USEEIO v1.3.0). Provides Type I & Type SAM multipliers, Doubly-Constrained Gravity / FLQ / AFLQ / SLQ Regional Purchase Coefficients (RPCs), multi-county MRIO commuting spillovers, federal/state/local fiscal impacts, Scope 1/2/3 CO2e footprints, Structural Path Analysis, Monte Carlo 90% CIs, signed multi-sector composite scenarios, and a zero-dependency MCP 2024-11-05 server.
+> Clean-room open-source US regional Input-Output & Social Accounting Matrix (SAM) engine built exclusively on public federal accounts (BEA 402-sector I-O RAS-updated to 2025, BLS QCEW 2025, Census CBP/LODES8/ACS, US EPA USEEIO v1.3.0). Provides Type I & Type SAM multipliers, Doubly-Constrained Gravity / FLQ / AFLQ / SLQ Regional Purchase Coefficients (RPCs), multi-county & cross-state MRIO commuting spillovers, federal/state/local fiscal impacts, Scope 1/2/3 CO2e footprints, Structural Path Analysis, Monte Carlo 90% CIs, signed multi-sector composite scenarios, BEA 2017 purchaser-to-producer price margining, Hypothetical Extraction Method (HEM) industry contribution, multi-year lifecycle NPV, CGE-Lite labor-market crowding-out, multi-state coverage (6 flagship states + 3,115-county nationwide master index), and a zero-dependency MCP 2024-11-05 server.
 
 ## Quick Rules for AI Agents
 
@@ -24,15 +24,17 @@ Pure-Python MCP 2024-11-05 stdio JSON-RPC 2.0 server (`python -m opensam.ai.mcp_
 }
 ```
 
-### MCP Tools (7)
-
-- `search_bea_sectors` — Deterministic synonym + TF-IDF search over all 402 BEA detail sectors.
-- `list_regions` — List available counties/states with BEA 2025 GDP, personal income, population, and LODES8 commuting retention.
-- `run_economic_impact` — Run full Type I + Type SAM + Fiscal + EPA CO2e + SPA + optional MRIO & Monte Carlo 90% CI shock.
-- `run_composite_scenario` — Run built-in AI-age/policy presets (`ai_datacenter_capex`, `ai_datacenter_opex`, `ai_automation_reallocation`, `triangle_biotech_campus`, `ev_battery_supply_chain`) or custom signed multi-sector scenarios.
-- `parse_natural_language_shock` — Deterministically parse plain English into verified FIPS + top-3 BEA 402 codes with confidence scores + MRIO/RPC/UQ flags.
-- `compare_rpc_methods` — Side-by-side comparison across Doubly-Constrained Gravity, Flegg FLQ, AFLQ, and SLQ.
-- `get_county_audit` — Full BEA 2025 account reconciliation, EFSY LP unsuppression diagnostics, and LODES8 commuting retention for any built FIPS.
+### MCP Tools (10)
+- `search_bea_sectors`: Search all 402 BEA detail industries.
+- `list_regions`: List built counties/states across CA, DC, NC, NY, TN, TX (570 counties) with 2025 GDP, jobs, and LODES8 retention.
+- `run_economic_impact`: Run Type I + 9-bracket Type SAM shock (with `price_basis="purchaser"`, `apply_crowding_out`, MRIO, SPA, Fiscal, EPA CO2e, and Monte Carlo 90% UQ).
+- `run_composite_scenario`: Run signed multi-sector AI-era & policy presets or custom legs.
+- `parse_natural_language_shock`: Deterministically parse plain English across 6 built states + 3,222 US counties into verified FIPS & BEA 402 codes.
+- `compare_rpc_methods`: Side-by-side Gravity vs. FLQ vs. AFLQ vs. SLQ comparison.
+- `get_county_audit`: BEA 2025 reconciliation, HiGHS LP unsuppression diagnostics, LODES8 commuting partners, and 9-bracket ACS5 households.
+- `run_industry_contribution`: Exact Hypothetical Extraction Method (HEM) industry footprint (zero own-sector double-counting).
+- `run_lifecycle_scenario`: Multi-year CapEx -> OpEx project lifecycle NPV with CGE-Lite supply constraints.
+- `get_bea_margin_split`: Official BEA 2017 Purchaser-to-Producer wholesale/retail/freight margin split across all 402 commodities.
 
 ### MCP Resources (2)
 
@@ -63,6 +65,38 @@ uv run opensam serve --host 127.0.0.1 --port 8090
 
 ## Python SDK Usage
 
+High-level `OpenSAM` client (recommended):
+
+```python
+from opensam import OpenSAM
+
+sam = OpenSAM()
+
+# 1. Single-sector regional SAM shock (Gravity RPC default; any built state)
+res = sam.shock("37183", sector="541511", output=100_000_000,
+                rpc="gravity", mrio=["37063", "37135"], uncertainty=True)
+
+# 2. Purchaser-price shock (auto-unmargined via BEA 2017 margins)
+split = sam.margin_split("325412")                 # 45.45% producer / 14.09% wholesale / ...
+res_pur = sam.shock("37183", sector="325412", output=100_000_000, price_basis="purchaser")
+
+# 3. CGE-Lite labor-market crowding-out bounds
+res_co = sam.shock("37183", sector="541511", output=250_000_000, crowding_out=True)
+
+# 4. Hypothetical Extraction Method (HEM) industry contribution (zero double-counting)
+contrib = sam.contribution("37063", ["325412", "325414", "541700"])
+
+# 5. Multi-year project lifecycle NPV (CapEx -> OpEx)
+lc = sam.lifecycle("ai_datacenter_10yr")
+
+# 6. Multi-state discovery & signed composite scenarios
+sam.states()                                       # ['CA', 'DC', 'NC', 'NY', 'TN', 'TX']
+sam.counties(state="TN")
+res_sc = sam.scenario("ai_datacenter_opex")
+```
+
+Low-level deterministic helpers (also exported):
+
 ```python
 from opensam.ai import (
     CompositeScenario,
@@ -74,14 +108,14 @@ from opensam.ai import (
 from opensam.schemas import ShockRequest
 from opensam.validation.benchmark import resolve_regional_solver
 
-# 1. Deterministic NL parsing (top-3 verified BEA 402 codes + FIPS + MRIO)
+# Deterministic NL parsing (top-3 verified BEA 402 codes + FIPS + MRIO)
 parsed = parse_nl_scenario("$250M biotech expansion in Durham with Triangle spillovers")
 
-# 2. Single-sector SAM shock
+# Single-sector SAM shock
 solver_fn, _ = resolve_regional_solver()
 res = solver_fn(ShockRequest(**parsed["shock_request"]))
 
-# 3. Signed multi-sector AI-age composite scenario (preset or custom)
+# Signed multi-sector AI-age composite scenario (preset or custom)
 ai_reallocation = get_scenario_preset("ai_automation_reallocation")
 net_res = run_composite_scenario(ai_reallocation, solver_fn)
 ```
@@ -114,7 +148,11 @@ Start with `uv run opensam serve --host 127.0.0.1 --port 8090` (interactive Open
 
 ## Documentation & Key Files
 
+- [client.py](src/opensam/client.py): High-level `OpenSAM` SDK client (`shock`, `contribution`, `lifecycle`, `margin_split`, `ask`, `scenario`, `compare_rpc`, `states`, `counties`).
 - [schemas.py](src/opensam/schemas.py): Canonical Pydantic data contracts (`ShockRequest`, `ShockResult`, `FiscalImpact`, `EnvImpact`).
+- [margins.py](src/opensam/engine/margins.py): BEA 2017 purchaser-to-producer price margining.
+- [contribution.py](src/opensam/engine/contribution.py): Hypothetical Extraction Method (HEM) industry contribution.
+- [dynamic.py](src/opensam/engine/dynamic.py): CGE-Lite crowding-out & multi-year lifecycle NPV.
 - [scenarios.py](src/opensam/ai/scenarios.py): Signed linear superposition & verified AI-age scenario presets.
 - [nl_parser.py](src/opensam/ai/nl_parser.py): Deterministic NL-to-BEA/FIPS parser & TF-IDF sector search.
 - [mcp_server.py](src/opensam/ai/mcp_server.py): Pure-Python MCP 2024-11-05 stdio JSON-RPC 2.0 server.

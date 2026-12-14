@@ -1,6 +1,6 @@
 [project]
 name = "opensam"
-version = "0.1.0"
+version = "0.2.0"
 description = "Clean-room open-source US regional Input-Output & Social Accounting Matrix (SAM) engine built on public federal accounts (BEA, BLS, Census, BTS)."
 readme = "README.md"
 requires-python = ">=3.11"

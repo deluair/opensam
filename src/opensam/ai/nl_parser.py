@@ -15,6 +15,7 @@ can audit the exact industry mapping before running the SAM solver.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections import Counter
@@ -28,6 +29,10 @@ from opensam.schemas import (
     COUNTY_GEO_PARQUET,
     COUNTY_MACRO_PARQUET,
     NATIONAL_SECTORS_PARQUET,
+    PROCESSED_DIR,
+    ROOT_DIR,
+    STATE_REGISTRY_JSON,
+    PriceBasis,
     RPCMethod,
     ShockType,
 )
@@ -68,6 +73,7 @@ DOMAIN_SYNONYMS: dict[str, list[tuple[str, float]]] = {
     "biotechnology": [("325412", 0.96), ("325414", 0.88), ("541700", 0.78)],
     "pharma": [("325412", 0.98), ("325414", 0.80), ("325411", 0.72)],
     "pharmaceutical": [("325412", 0.99), ("325411", 0.78), ("325414", 0.76)],
+    "pharmaceuticals": [("325412", 0.99), ("325411", 0.78), ("325414", 0.76)],
     "biologics": [("325414", 0.98), ("325412", 0.82), ("541700", 0.68)],
     "life sciences": [("325412", 0.92), ("541700", 0.88), ("325414", 0.82)],
     "clinical trial": [("541700", 0.95), ("325412", 0.78), ("325413", 0.72)],
@@ -145,7 +151,7 @@ DOMAIN_SYNONYMS: dict[str, list[tuple[str, float]]] = {
 }
 
 # ---------------------------------------------------------------------------
-# Geographic Aliases (Verified against county_macro_nc_2025.parquet)
+# Geographic Aliases (Verified against built state macro parquets & US geo)
 # ---------------------------------------------------------------------------
 
 REGION_ALIASES: list[tuple[str, list[str], str, bool]] = [
@@ -192,6 +198,27 @@ REGION_ALIASES: list[tuple[str, list[str], str, bool]] = [
         "Piedmont Triad, NC (Guilford, Forsyth, Randolph)",
         True,
     ),
+    # Flagship nationwide city & metro aliases (TX, TN, CA, NY, DC)
+    ("austin", ["48453"], "Travis, TX", False),
+    ("houston", ["48201"], "Harris, TX", False),
+    ("dallas", ["48113"], "Dallas, TX", False),
+    ("knoxville", ["47093"], "Knox, TN", False),
+    ("nashville", ["47037"], "Davidson, TN", False),
+    ("memphis", ["47157"], "Shelby, TN", False),
+    ("silicon valley", ["06085"], "Santa Clara, CA", False),
+    ("san jose", ["06085"], "Santa Clara, CA", False),
+    ("san francisco", ["06075"], "San Francisco, CA", False),
+    ("los angeles", ["06037"], "Los Angeles, CA", False),
+    ("new york city", ["36061"], "New York, NY", False),
+    ("manhattan", ["36061"], "New York, NY", False),
+    ("nyc", ["36061"], "New York, NY", False),
+    ("brooklyn", ["36047"], "Kings, NY", False),
+    ("washington, d.c.", ["11001"], "District of Columbia, DC", False),
+    ("washington d.c.", ["11001"], "District of Columbia, DC", False),
+    ("washington, dc", ["11001"], "District of Columbia, DC", False),
+    ("washington dc", ["11001"], "District of Columbia, DC", False),
+    ("district of columbia", ["11001"], "District of Columbia, DC", False),
+    ("dc", ["11001"], "District of Columbia, DC", False),
     # Single-county NC cities & county aliases
     ("wake county", ["37183"], "Wake, NC", False),
     ("wake forest", ["37183"], "Wake, NC", False),
@@ -232,9 +259,19 @@ REGION_ALIASES: list[tuple[str, list[str], str, bool]] = [
     ("fayetteville", ["37051"], "Cumberland, NC", False),
     ("pitt county", ["37147"], "Pitt, NC", False),
     ("greenville", ["37147"], "Pitt, NC", False),
+    # Built statewide aliases (matched only if no county/city alias matched)
     ("north carolina", ["37000"], "North Carolina", False),
     ("statewide", ["37000"], "North Carolina", False),
     ("nc", ["37000"], "North Carolina", False),
+    ("tennessee", ["47000"], "Tennessee", False),
+    ("tn", ["47000"], "Tennessee", False),
+    ("texas", ["48000"], "Texas", False),
+    ("tx", ["48000"], "Texas", False),
+    ("california", ["06000"], "California", False),
+    ("ca", ["06000"], "California", False),
+    ("new york state", ["36000"], "New York", False),
+    ("new york", ["36000"], "New York", False),
+    ("ny", ["36000"], "New York", False),
 ]
 
 TRIANGLE_FIPS = ("37183", "37063", "37135")
@@ -317,6 +354,28 @@ _STOPWORDS = frozenset(
         "year",
         "annual",
         "yearly",
+        "austin",
+        "houston",
+        "dallas",
+        "knoxville",
+        "nashville",
+        "memphis",
+        "manhattan",
+        "nyc",
+        "brooklyn",
+        "tx",
+        "tn",
+        "ca",
+        "ny",
+        "dc",
+        "texas",
+        "tennessee",
+        "california",
+        "tight",
+        "crowding",
+        "constrained",
+        "purchaser",
+        "hub",
     }
 )
 
@@ -385,6 +444,28 @@ _UNCERTAINTY_TRIGGERS = (
     "bootstrap",
     "uq",
     "probabilistic",
+)
+
+_PURCHASER_PRICE_TRIGGERS = (
+    "purchaser",
+    "purchaser price",
+    "purchaser-price",
+    "retail spending",
+    "consumer spending",
+    "retail price",
+    "delivered price",
+)
+
+_CROWDING_OUT_TRIGGERS = (
+    "crowding out",
+    "crowding-out",
+    "tight labor",
+    "supply constrained",
+    "supply-constrained",
+    "cge-lite",
+    "cge lite",
+    "labor constrained",
+    "labor constraint",
 )
 
 
@@ -467,53 +548,108 @@ def _load_sector_index() -> dict[str, Any]:
     }
 
 
+def _discover_built_macro_paths() -> list[tuple[str, Path]]:
+    """Return ``(state_abbr, macro_parquet_path)`` across all built states in state_registry.json."""
+    discovered: dict[str, Path] = {}
+    if STATE_REGISTRY_JSON.exists():
+        try:
+            raw = json.loads(STATE_REGISTRY_JSON.read_text(encoding="utf-8"))
+            for st_key, entry in (raw.get("states") or {}).items():
+                st = str(entry.get("state_abbr") or st_key).strip().upper()
+                rel = (entry.get("artifacts") or {}).get("macro")
+                if rel:
+                    cand = ROOT_DIR / rel
+                    if cand.exists():
+                        discovered[st] = cand
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    if not discovered:
+        for path in sorted(PROCESSED_DIR.glob("county_macro_*_2025.parquet")):
+            parts = path.stem.split("_")
+            if len(parts) >= 4:
+                discovered[parts[2].upper()] = path
+    if not discovered and COUNTY_MACRO_PARQUET.exists():
+        discovered["NC"] = COUNTY_MACRO_PARQUET
+
+    return sorted(discovered.items())
+
+
 @lru_cache(maxsize=1)
 def _load_region_index() -> dict[str, Any]:
-    """Load NC macro counties and all 3,222 US counties from parquet."""
-    nc_rows = _read_parquet_rows(
-        COUNTY_MACRO_PARQUET,
-        [
-            "fips",
-            "name",
-            "gdp_2025_k",
-            "personal_income_2025_k",
-            "population_2025",
-            "lodes_commute_retention_rate",
-        ],
-    )
+    """Load all built-state macro counties (CA, DC, NC, NY, TN, TX) and all 3,222 US counties."""
+    macro_cols = [
+        "fips",
+        "name",
+        "gdp_2025_k",
+        "personal_income_2025_k",
+        "population_2025",
+        "lodes_commute_retention_rate",
+    ]
+    built_rows: list[dict[str, Any]] = []
+    for st_abbr, macro_path in _discover_built_macro_paths():
+        for row in _read_parquet_rows(macro_path, macro_cols):
+            row["fips"] = str(row["fips"]).zfill(5)
+            row["state_abbr"] = st_abbr
+            built_rows.append(row)
+
     geo_rows = _read_parquet_rows(
         COUNTY_GEO_PARQUET,
         ["fips", "state_abbr", "name", "lat", "lon"],
     )
 
-    nc_by_fips: dict[str, dict[str, Any]] = {}
-    nc_name_map: dict[str, dict[str, Any]] = {}
-    for row in nc_rows:
-        fips = str(row["fips"]).zfill(5)
-        row["fips"] = fips
-        nc_by_fips[fips] = row
+    built_by_fips: dict[str, dict[str, Any]] = {}
+    built_county_st: dict[tuple[str, str], dict[str, Any]] = {}
+    built_name_candidates: dict[str, list[dict[str, Any]]] = {}
+    for row in built_rows:
+        fips = row["fips"]
+        st = row["state_abbr"]
+        built_by_fips[fips] = row
         base = str(row["name"]).split(",")[0].strip().lower()
-        nc_name_map[base] = row
+        clean_base = re.sub(
+            r"\s+(county|parish|borough|census area|municipality|city and borough)$",
+            "",
+            base,
+        )
+        if not fips.endswith("000"):
+            built_county_st[(clean_base, st)] = row
+            built_name_candidates.setdefault(clean_base, []).append(row)
+
+    # Disambiguate same-name counties across built states: prefer NC first (v0.1 compat), then GDP
+    built_name_map: dict[str, dict[str, Any]] = {}
+    for cname, cands in built_name_candidates.items():
+        cands.sort(
+            key=lambda r: (
+                0 if r["state_abbr"] == "NC" else 1,
+                -float(r.get("gdp_2025_k") or 0.0),
+            )
+        )
+        built_name_map[cname] = cands[0]
 
     geo_by_fips: dict[str, dict[str, Any]] = {}
     geo_county_st: dict[tuple[str, str], dict[str, Any]] = {}
+    geo_by_name: dict[str, dict[str, Any]] = {}
     for row in geo_rows:
         fips = str(row["fips"]).zfill(5)
         row["fips"] = fips
+        st = str(row["state_abbr"]).upper()
         geo_by_fips[fips] = row
         clean_name = re.sub(
             r"\s+(county|parish|borough|census area|municipality|city and borough)$",
             "",
             str(row["name"]).strip().lower(),
         )
-        geo_county_st[(clean_name, str(row["state_abbr"]).upper())] = row
+        geo_county_st[(clean_name, st)] = row
+        geo_by_name.setdefault(clean_name, row)
 
     return {
-        "nc_rows": nc_rows,
-        "nc_by_fips": nc_by_fips,
-        "nc_name_map": nc_name_map,
+        "built_rows": built_rows,
+        "built_by_fips": built_by_fips,
+        "built_county_st": built_county_st,
+        "built_name_map": built_name_map,
         "geo_by_fips": geo_by_fips,
         "geo_county_st": geo_county_st,
+        "geo_by_name": geo_by_name,
     }
 
 
@@ -736,8 +872,11 @@ def _parse_amount_and_type(prompt: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 _FIPS_RE = re.compile(r"\b(\d{5})\b")
+_COUNTY_EXPLICIT_ST_RE = re.compile(
+    r"\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\s+County(?:,\s*|\s+)([A-Z]{2})\b"
+)
 _COUNTY_ST_RE = re.compile(
-    r"\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\s*(?:County)?,\s*([A-Z]{2})\b"
+    r"\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?),\s*([A-Z]{2})\b"
 )
 _COUNTY_WORD_RE = re.compile(
     r"\b([A-Za-z]+(?:\s+[A-Za-z]+)?)\s+county\b",
@@ -746,24 +885,26 @@ _COUNTY_WORD_RE = re.compile(
 
 
 def _resolve_region(prompt: str) -> dict[str, Any]:
-    """Resolve county / state / metro region from parquet tables and aliases."""
+    """Resolve county / state / metro region across all built states + 3,222 US counties."""
     ridx = _load_region_index()
-    nc_by_fips: dict[str, dict[str, Any]] = ridx["nc_by_fips"]
-    nc_name_map: dict[str, dict[str, Any]] = ridx["nc_name_map"]
+    built_by_fips: dict[str, dict[str, Any]] = ridx["built_by_fips"]
+    built_county_st: dict[tuple[str, str], dict[str, Any]] = ridx["built_county_st"]
+    built_name_map: dict[str, dict[str, Any]] = ridx["built_name_map"]
     geo_by_fips: dict[str, dict[str, Any]] = ridx["geo_by_fips"]
     geo_county_st: dict[tuple[str, str], dict[str, Any]] = ridx["geo_county_st"]
+    geo_by_name: dict[str, dict[str, Any]] = ridx["geo_by_name"]
 
     p_lower = prompt.lower()
 
-    # 1. Explicit 5-digit FIPS codes present in NC or US county gazetteer
+    # 1. Explicit 5-digit FIPS codes present in built states or US county gazetteer
     explicit_fips: list[str] = []
     for cand in _FIPS_RE.findall(prompt):
-        if (cand in nc_by_fips or cand in geo_by_fips) and cand not in explicit_fips:
+        if (cand in built_by_fips or cand in geo_by_fips) and cand not in explicit_fips:
             explicit_fips.append(cand)
     if explicit_fips:
         names = [
-            str(nc_by_fips[f]["name"])
-            if f in nc_by_fips
+            str(built_by_fips[f]["name"])
+            if f in built_by_fips
             else f"{geo_by_fips[f]['name']}, {geo_by_fips[f]['state_abbr']}"
             for f in explicit_fips
         ]
@@ -776,17 +917,17 @@ def _resolve_region(prompt: str) -> dict[str, Any]:
             "region_defaulted": False,
         }
 
-    # 2. Explicit "<County> [County], <ST>" (supports any of 3,222 US counties!)
-    m_st = _COUNTY_ST_RE.search(prompt)
-    if m_st:
-        cname = m_st.group(1).strip().lower()
-        st = m_st.group(2).strip().upper()
-        if st == "NC" and cname in nc_name_map:
-            row = nc_name_map[cname]
+    # 2. Explicit "<Name> County, <ST>" or "<Name> County <ST>" (exact county + state)
+    m_exp = _COUNTY_EXPLICIT_ST_RE.search(prompt)
+    if m_exp:
+        cname = m_exp.group(1).strip().lower()
+        st = m_exp.group(2).strip().upper()
+        if (cname, st) in built_county_st:
+            row = built_county_st[(cname, st)]
             return {
                 "fips": [row["fips"]],
                 "name": str(row["name"]),
-                "matched_alias": m_st.group(0),
+                "matched_alias": m_exp.group(0),
                 "confidence": 0.99,
                 "is_multi_county": False,
                 "region_defaulted": False,
@@ -796,25 +937,24 @@ def _resolve_region(prompt: str) -> dict[str, Any]:
             return {
                 "fips": [row["fips"]],
                 "name": f"{row['name']}, {row['state_abbr']}",
-                "matched_alias": m_st.group(0),
+                "matched_alias": m_exp.group(0),
                 "confidence": 0.98,
                 "is_multi_county": False,
                 "region_defaulted": False,
             }
 
-    # 3. Curated aliases: distinguish single-county origin vs multi-county corridor
+    # 3. Curated aliases: distinguish single-county/city origin vs multi-county corridor
     single_hits: list[tuple[int, str, list[str], str]] = []
     multi_hits: list[tuple[int, str, list[str], str]] = []
     for alias, fips_list, display_name, is_multi in REGION_ALIASES:
         if _phrase_in_text(alias, p_lower):
-            # Avoid matching bare "nc" if a specific NC county already matched
             if is_multi:
                 multi_hits.append((len(alias), alias, fips_list, display_name))
             else:
                 single_hits.append((len(alias), alias, fips_list, display_name))
 
-    # Prefer specific single-county alias over statewide "nc" / "north carolina"
-    county_single_hits = [h for h in single_hits if h[2] != ["37000"]]
+    # Prefer specific single-county/city alias over statewide (*000) aliases
+    county_single_hits = [h for h in single_hits if not h[2][0].endswith("000")]
     if county_single_hits:
         county_single_hits.sort(key=lambda item: item[0], reverse=True)
         _, alias, fips_list, display_name = county_single_hits[0]
@@ -841,15 +981,40 @@ def _resolve_region(prompt: str) -> dict[str, Any]:
             "_corridor_fips": list(fips_list),
         }
 
-    # 4. "<Name> County" against all 100 NC counties
+    # 4. Explicit "<County>, <ST>" (supports any of 3,222 US counties!)
+    m_st = _COUNTY_ST_RE.search(prompt)
+    if m_st:
+        cname = m_st.group(1).strip().lower()
+        st = m_st.group(2).strip().upper()
+        if (cname, st) in built_county_st:
+            row = built_county_st[(cname, st)]
+            return {
+                "fips": [row["fips"]],
+                "name": str(row["name"]),
+                "matched_alias": m_st.group(0),
+                "confidence": 0.99,
+                "is_multi_county": False,
+                "region_defaulted": False,
+            }
+        if (cname, st) in geo_county_st:
+            row = geo_county_st[(cname, st)]
+            return {
+                "fips": [row["fips"]],
+                "name": f"{row['name']}, {row['state_abbr']}",
+                "matched_alias": m_st.group(0),
+                "confidence": 0.98,
+                "is_multi_county": False,
+                "region_defaulted": False,
+            }
+
+    # 5. "<Name> County" against all built states (570 counties) then US gazetteer
     for m_cnty in _COUNTY_WORD_RE.finditer(prompt):
         cand = m_cnty.group(1).strip().lower()
-        # Strip leading prepositions like "in randolph" -> "randolph"
         parts = cand.split()
         for start in range(len(parts)):
             sub = " ".join(parts[start:])
-            if sub in nc_name_map:
-                row = nc_name_map[sub]
+            if sub in built_name_map:
+                row = built_name_map[sub]
                 return {
                     "fips": [row["fips"]],
                     "name": str(row["name"]),
@@ -858,10 +1023,20 @@ def _resolve_region(prompt: str) -> dict[str, Any]:
                     "is_multi_county": False,
                     "region_defaulted": False,
                 }
+            if sub in geo_by_name:
+                row = geo_by_name[sub]
+                return {
+                    "fips": [row["fips"]],
+                    "name": f"{row['name']}, {row['state_abbr']}",
+                    "matched_alias": m_cnty.group(0),
+                    "confidence": 0.93,
+                    "is_multi_county": False,
+                    "region_defaulted": False,
+                }
 
-    # 5. Preposition + NC county name (e.g., "in Alamance", "in Buncombe")
-    for cname, row in sorted(nc_name_map.items(), key=lambda kv: -len(kv[0])):
-        if row["fips"] == "37000" or len(cname) < 4:
+    # 6. Preposition + built county name (e.g., "in Alamance", "in Travis", "in Knox")
+    for cname, row in sorted(built_name_map.items(), key=lambda kv: -len(kv[0])):
+        if row["fips"].endswith("000") or len(cname) < 4:
             continue
         if re.search(rf"\b(?:in|for|across|of)\s+{re.escape(cname)}\b", p_lower):
             return {
@@ -873,7 +1048,7 @@ def _resolve_region(prompt: str) -> dict[str, Any]:
                 "region_defaulted": False,
             }
 
-    # 6. Statewide NC alias ("North Carolina", "NC", "statewide")
+    # 7. Statewide built-state alias ("North Carolina", "Texas", "Tennessee", "California", "New York")
     if single_hits:
         single_hits.sort(key=lambda item: item[0], reverse=True)
         _, alias, fips_list, display_name = single_hits[0]
@@ -886,7 +1061,7 @@ def _resolve_region(prompt: str) -> dict[str, Any]:
             "region_defaulted": False,
         }
 
-    # 7. Fallback to North Carolina statewide (flagged explicitly in warnings)
+    # 8. Fallback to North Carolina statewide (flagged explicitly in warnings)
     return {
         "fips": ["37000"],
         "name": "North Carolina",
@@ -979,6 +1154,12 @@ def parse_nl_scenario(prompt: str) -> dict[str, Any]:
     mrio = _detect_mrio(prompt_lower, region)
     rpc_method = _detect_rpc_method(prompt_lower)
     include_uncertainty = any(_phrase_in_text(t, prompt_lower) for t in _UNCERTAINTY_TRIGGERS)
+    price_basis: PriceBasis = (
+        "purchaser"
+        if any(_phrase_in_text(t, prompt_lower) for t in _PURCHASER_PRICE_TRIGGERS)
+        else "producer"
+    )
+    apply_crowding_out = any(_phrase_in_text(t, prompt_lower) for t in _CROWDING_OUT_TRIGGERS)
 
     sector_matches = search_sectors(prompt_clean, limit=3)
     selected_sector = sector_matches[0] if sector_matches else None
@@ -1017,6 +1198,8 @@ def parse_nl_scenario(prompt: str) -> dict[str, Any]:
                 "include_mrio": mrio["include_mrio"],
                 "mrio_fips": list(mrio["mrio_fips"]),
                 "include_uncertainty": include_uncertainty,
+                "price_basis": price_basis,
+                "apply_crowding_out": apply_crowding_out,
             }
         composite_scenario = {
             "id": "nl_parsed_scenario",
@@ -1049,6 +1232,8 @@ def parse_nl_scenario(prompt: str) -> dict[str, Any]:
         "mrio": mrio,
         "rpc_method": rpc_method,
         "include_uncertainty": include_uncertainty,
+        "price_basis": price_basis,
+        "apply_crowding_out": apply_crowding_out,
         "suggested_preset": suggested_preset,
         "shock_request": shock_request,
         "composite_scenario": composite_scenario,

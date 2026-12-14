@@ -2,7 +2,7 @@
 
 **Clean-Room Open-Source US Regional Input-Output & Social Accounting Matrix (SAM) Engine**
 
-OpenSAM is a transparent, reproducible, MIT-licensed regional economic impact modeling engine for US counties, multi-county metros, and states. Built from scratch on public federal accounts (BEA, BLS, US Census Bureau, and US EPA), it computes Type I and 9-bracket Type SAM multipliers, multi-county MRIO spillovers, 51-jurisdiction federal/state/local fiscal impacts, Scope 1/2/3 CO2e emissions, Defourny–Thorbecke structural supply-chain paths, and Monte Carlo 90% confidence intervals—accessible via Python SDK, CLI, FastAPI Web Studio, REST API, and a zero-dependency Model Context Protocol (MCP) server.
+OpenSAM is a transparent, reproducible, MIT-licensed regional economic impact modeling engine for US counties, multi-county metros, and states. Built from scratch on public federal accounts (BEA, BLS, US Census Bureau, and US EPA), it computes Type I and 9-bracket Type SAM multipliers, multi-county MRIO spillovers, 51-jurisdiction federal/state/local fiscal impacts, Scope 1/2/3 CO2e emissions, Defourny–Thorbecke structural supply-chain paths, and Monte Carlo 90% confidence intervals, plus BEA 2017 purchaser-to-producer price margining, Hypothetical Extraction Method (HEM) industry contribution, and multi-year lifecycle NPV with CGE-Lite labor-market crowding-out—accessible via Python SDK, CLI, FastAPI Web Studio, REST API, and a zero-dependency Model Context Protocol (MCP) server.
 
 ---
 
@@ -12,7 +12,7 @@ OpenSAM is a transparent, reproducible, MIT-licensed regional economic impact mo
 |---|---|---|---|---|
 | **License & Transparency** | MIT open-source; every matrix, LP bound, and equation inspectable | Closed-source, annual seat/state license | Paid tables per region ($275/region); multipliers only | CC0 / Public Domain (R package) |
 | **Sector Granularity** | 402 BEA Detail industries (2017 Benchmark RAS-updated to 2025 Summary) | ~500+ proprietary industry codes | 372 detail / 64 aggregate BEA industries | 71 BEA Summary industries (state-level) |
-| **Geographic Scope** | Any US county, multi-county union, or state (NC prebuilt; any state via `opensam fetch`) | US counties, ZIPs, states | Counties, MSAs, states | 50 US states (no county disaggregation) |
+| **Geographic Scope** | Any US county, multi-county union, or state (6 states prebuilt: CA, DC, NC, NY, TN, TX; 3,115-county US BEA 2025 master index; any of 50 states + DC via `opensam fetch`) | US counties, ZIPs, states | Counties, MSAs, states | 50 US states (no county disaggregation) |
 | **Disclosure Unsuppression** | Explicit EFSY HiGHS Linear Programming on BLS QCEW + Census CBP (0 bounds violations) | Proprietary internal algorithms | BEA internal non-public files | State-level only |
 | **Regionalization (RPC)** | Doubly-Constrained Gravity (default), Flegg FLQ, AFLQ, and SLQ side-by-side | Proprietary gravity / trade-flow model | Location-quotient based | Commodity Flow Survey (state-to-state) |
 | **Household Closure (Type SAM)** | Explicit `411 x 411` SAM with 9 ACS 2024 income brackets, IRS/state tax leakages & LODES8 commuting | 9-bracket SAM with commuting adjustment | Single aggregate household row (Type II) | Open Type I / USEEIO focus |
@@ -69,6 +69,38 @@ Notice the structural insight captured by signed superposition: displacing 500 r
 
 ---
 
+## v0.2.0: Multi-State Coverage & Beyond-IMPLAN Capabilities
+
+### Multi-State Coverage
+
+OpenSAM v0.2.0 ships **6 flagship US jurisdictions** (CA, DC, NC, NY, TN, TX) built end-to-end — **570 counties**, **128,274 reconciled industry rows**, **0 LP bounds violations**, **0 NaNs** — plus a **3,115-county nationwide US BEA 2025 master index**, and on-demand `opensam fetch --state XX` for all 50 states + DC.
+
+### Verified 6-State Custom Software (`541511`) Benchmark (Gravity RPC + CGE-Lite Crowding-Out)
+
+`$100M` direct output shock, Doubly-Constrained Gravity RPC, CGE-Lite labor-market crowding-out at `u = 3.8%`, `NAIRU = 4.2%` (Bartik 2012 / Partridge-Rickman 2010):
+
+| State / County (FIPS) | Type SAM | Total Output ($M) | Total Jobs | CGE-Lite Jobs | LODES8 Retention | State IIT ($M) | Local Tax ($M) | CO2e (MT) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Wake, NC (`37183`) | **1.221x** | $122.10M | 595.9 | 490.0 | 50.5% | $3.06M | $0.89M | 8,541 |
+| Knox, TN (`47093`) | **1.240x** | $124.05M | 573.2 | 465.5 | 52.1% | $0.00M | $1.03M | 8,749 |
+| Travis (Austin), TX (`48453`) | **1.235x** | $123.50M | 498.3 | 411.3 | 45.9% | $0.00M | $1.06M | 8,550 |
+| Santa Clara, CA (`06085`) | **1.163x** | $116.27M | 255.0 | 211.2 | 55.5% | $7.40M | $0.83M | 8,346 |
+| Manhattan, NY (`36061`) | **1.202x** | $120.15M | 335.0 | 277.7 | 21.3% | $6.04M | $2.29M | 8,146 |
+| District of Columbia (`11001`) | **1.220x** | $121.99M | 430.6 | 354.9 | 32.2% | $4.71M | $0.73M | 8,278 |
+
+TN and TX have `$0.00` state income tax (no state IIT); NY, CA, and DC carry the highest state income-tax burdens. CGE-Lite jobs are the net supply-constrained employment after labor-market crowding-out.
+
+### New Beyond-IMPLAN Capabilities
+
+- **BEA 2017 Purchaser-to-Producer Margining** (`price_basis='purchaser'`): Unmargins retail/delivered expenditures into factory-gate producer plus wholesale, retail, and freight legs. On a `$100M` Wake shock, Pharma `325412` splits **45.45% producer / 14.09% wholesale / 38.34% retail / 2.13% freight**, yielding **377.9** total jobs vs **88.9** producer-price jobs.
+- **Hypothetical Extraction Method (HEM) Industry Contribution** (`sam.contribution`): Exact zero-double-counting industry contribution (Dietzenbacher & van der Linden 1997; Miller & Lahr 2001). Durham Life Sciences (`325412`+`325414`+`541700`) = **29.19%** of Durham GDP; Durham Pharma `325412` = **11.54%**.
+- **Multi-Year Project Lifecycle NPV** (`sam.lifecycle`): `ai_datacenter_10yr` (Wake NC) = **$1.57B cumulative / $1.34B NPV** output @ 3.5% (OMB Circular A-4), **1,361 peak CapEx job-years/yr** → **245 permanent OpEx jobs**, **227,770 MT CO2e**.
+- **Labor-Market Crowding-Out (CGE-Lite)** (`crowding_out=True`): Supply-constrained displacement driven by unemployment vs NAIRU, shock-to-unemployed ratio, wage elasticity, and capital utilization (Bartik 2012 / Partridge-Rickman 2010).
+- **Cross-State MRIO**: Multi-state spillover tracking (e.g., Wake NC → Knox TN, DC → Manhattan NY).
+- **Packaging & Tooling**: `examples/` (5 runnable scripts + notebook), `Dockerfile`, `Makefile`, `docker-compose.yml`, and `scripts/verify.sh` local CI-parity script.
+
+---
+
 ## Quickstart
 
 ### 1. Install
@@ -105,6 +137,11 @@ sam = OpenSAM()
 res = sam.shock("37063", sector="325412", output=100_000_000, mrio=["37183", "37135"], uncertainty=True)
 res_nl = sam.ask("$250M biotech expansion in Durham County with Research Triangle spillovers")
 res_dc = sam.scenario("ai_datacenter_opex")
+
+# v0.2.0: purchaser-price margining, HEM industry contribution & multi-year lifecycle NPV
+res_pur = sam.shock("37183", sector="325412", output=100_000_000, price_basis="purchaser")
+contrib = sam.contribution("37063", ["325412", "325414", "541700"])
+lc = sam.lifecycle("ai_datacenter_10yr")
 ```
 
 ### 4. Command-Line Interface (CLI)
@@ -140,7 +177,7 @@ Open `http://127.0.0.1:8090` for the interactive Web Studio, `http://127.0.0.1:8
 
 ### 6. AI Agent & MCP Integration
 
-OpenSAM includes a pure-Python MCP 2024-11-05 stdio JSON-RPC 2.0 server (`python -m opensam.ai.mcp_server`, zero extra MCP dependencies) with 7 typed tools and 2 resources. Add to `.mcp.json` for Claude Code, Antigravity (`agy`), Cursor, or Codex:
+OpenSAM includes a pure-Python MCP 2024-11-05 stdio JSON-RPC 2.0 server (`python -m opensam.ai.mcp_server` or `opensam mcp`, zero extra MCP dependencies) with **10 typed tools** (adding `run_industry_contribution`, `run_lifecycle_scenario`, and `get_bea_margin_split`) and 2 resources, alongside **AI-Age Web Studio 2.0** (Natural-Language Command Bar, 4 interactive analysis tabs, 6-state Geo spillover map, and live Python/CLI/MCP code generator). Add to `.mcp.json` for Claude Code, Antigravity (`agy`), Cursor, or Codex:
 
 ```json
 {

@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "opensam": {
+      "type": "stdio",
+      "command": "uv",
+      "args": ["run", "python", "-m", "opensam.ai.mcp_server"],
+      "cwd": "/path/to/opensam",
+      "env": {
+        "CENSUS_API_KEY": "${CENSUS_API_KEY}"
+      }
+    }
+  }
+}

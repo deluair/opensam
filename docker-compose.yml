@@ -1,0 +1,12 @@
+services:
+  opensam:
+    build: .
+    image: opensam:latest
+    container_name: opensam
+    ports:
+      - "8090:8090"
+    volumes:
+      - ./data:/app/data
+    environment:
+      - CENSUS_API_KEY=${CENSUS_API_KEY:-}
+    restart: unless-stopped

@@ -5,10 +5,15 @@ Registered as ``opensam`` via ``pyproject.toml``::
     opensam build --state NC
     opensam fetch --state TN --counties 47093
     opensam shock --fips 37183 --sector 541511 --output 100000000 --rpc gravity --mrio 37063,37135 --uq
+    opensam shock --fips 48453 --sector 325412 --output 50000000 --price-basis purchaser --crowding-out --unemployment 0.035
+    opensam contribution --fips 37063 --sectors 325412,325414
+    opensam lifecycle --preset ai_datacenter_10yr --fips 48453 --discount-rate 0.035
+    opensam margins --sector 325412 --channel pce
     opensam compare-rpc --fips 37183 --sector 325412 --output 100000000
     opensam sectors --query software
     opensam counties --state NC
     opensam validate --report VALIDATION_REPORT.md
+    opensam mcp
     opensam serve --host 127.0.0.1 --port 8090
 """
 
@@ -27,6 +32,15 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from opensam.engine.contribution import ContributionResult, run_industry_contribution
+from opensam.engine.dynamic import (
+    LIFECYCLE_PRESETS,
+    LifecycleResult,
+    get_lifecycle_preset,
+    list_lifecycle_presets,
+    run_lifecycle_scenario,
+)
+from opensam.engine.margins import MarginSplit, get_margin_split
 from opensam.ingest.us_fetcher import (
     STATE_ABBR_TO_NAME,
     fetch_and_build_state,
@@ -140,6 +154,7 @@ def _render_shock_result(res: ShockResult) -> None:
         f"[bold cyan]{res.region_name}[/bold cyan] ([dim]{', '.join(res.region_fips)}[/dim])\n"
         f"[bold]Sector:[/bold] {res.sector_code} — {res.sector_name}\n"
         f"[bold]Shock:[/bold] {shock_desc}  |  "
+        f"[bold]Price Basis:[/bold] {res.price_basis.upper()}  |  "
         f"[bold]RPC Method:[/bold] {res.rpc_method.upper()} (sector RPC={res.sector_rpc:.3f})  |  "
         f"[bold]Commuting Retention:[/bold] {res.commuting_retention_rate:.1%}"
     )
@@ -303,6 +318,50 @@ def _render_shock_result(res: ShockResult) -> None:
             )
         console.print(path_table)
 
+    # 8. Optional BEA Purchaser-to-Producer Margining Summary
+    if res.margin_applied is not None:
+        m_tbl = Table(title="BEA 2017 Purchaser-to-Producer Margin Split Applied", box=box.ROUNDED)
+        m_tbl.add_column("Metric", style="bold")
+        m_tbl.add_column("Value", justify="right")
+        m_tbl.add_row("Demand Channel", str(res.margin_applied.get("demand_channel", "auto")))
+        if "producer_share" in res.margin_applied:
+            m_tbl.add_row("Producer Share", f"{float(res.margin_applied['producer_share']):.1%}")
+        if "total_margin_share" in res.margin_applied:
+            m_tbl.add_row("Trade & Freight Margin", f"{float(res.margin_applied['total_margin_share']):.1%}")
+        console.print(m_tbl)
+
+    # 9. Optional CGE-Lite Supply-Constrained Crowding-Out Comparison
+    if res.supply_constrained is not None:
+        sc = res.supply_constrained
+        c_tbl = Table(
+            title=(
+                f"CGE-Lite Supply-Constrained Crowding-Out "
+                f"(Regime: {str(sc.get('labor_market_regime', '')).upper()}, "
+                f"phi={float(sc.get('crowding_out_factor_phi', 0.0)):.1%})"
+            ),
+            box=box.ROUNDED,
+        )
+        c_tbl.add_column("Scenario", style="bold")
+        c_tbl.add_column("Output", justify="right")
+        c_tbl.add_column("Jobs", justify="right")
+        c_tbl.add_column("Labor Income", justify="right")
+        c_tbl.add_column("Value Added", justify="right")
+        for label, key, style in (
+            ("Unconstrained SAM", "unconstrained", ""),
+            ("Supply-Constrained (CGE-Lite)", "constrained", "bold cyan"),
+            ("Crowded Out", "crowded_out", "yellow"),
+        ):
+            blk = sc.get(key) or {}
+            c_tbl.add_row(
+                label,
+                _fmt_usd(float(blk.get("output", 0.0))),
+                f"{float(blk.get('employment', 0.0)):,.1f}",
+                _fmt_usd(float(blk.get("labor_income", 0.0))),
+                _fmt_usd(float(blk.get("value_added", 0.0))),
+                style=style,
+            )
+        console.print(c_tbl)
+
 
 # ---------------------------------------------------------------------------
 # CLI Commands
@@ -420,6 +479,10 @@ def cmd_shock(
     labor_income: Annotated[float | None, typer.Option("--labor-income", help="Direct labor income shock in USD.")] = None,
     rpc: Annotated[str, typer.Option("--rpc", help="RPC method: gravity, flq, aflq, or slq.")] = "gravity",
     flq_delta: Annotated[float, typer.Option("--flq-delta", help="FLQ convexity parameter delta in (0, 1).")] = 0.25,
+    price_basis: Annotated[str, typer.Option("--price-basis", help="Price basis: producer (default) or purchaser (auto BEA margining).")] = "producer",
+    demand_channel: Annotated[str, typer.Option("--demand-channel", help="BEA margin channel when --price-basis purchaser: auto, pce, or equipment.")] = "auto",
+    crowding_out: Annotated[bool, typer.Option("--crowding-out/--no-crowding-out", help="Apply CGE-Lite labor-market crowding-out supply constraints.")] = False,
+    unemployment: Annotated[float, typer.Option("--unemployment", help="Regional unemployment rate for CGE-Lite crowding-out (default 0.038).")] = 0.038,
     mrio: Annotated[str | None, typer.Option("--mrio", help="Comma-separated additional county FIPS for MRIO spillover tracking.")] = None,
     uq: Annotated[bool, typer.Option("--uq/--no-uq", help="Run Monte Carlo 90% confidence interval uncertainty analysis.")] = False,
     mc_draws: Annotated[int, typer.Option("--mc-draws", help="Number of Monte Carlo draws when --uq is enabled.")] = 80,
@@ -431,6 +494,22 @@ def cmd_shock(
     rpc_norm = rpc.strip().lower()
     if rpc_norm not in RPC_METHODS:
         console.print(f"[bold red]Error:[/bold red] Invalid --rpc {rpc!r}. Choose from {', '.join(RPC_METHODS)}.")
+        raise typer.Exit(code=2)
+
+    pb_norm = price_basis.strip().lower()
+    if pb_norm not in ("producer", "purchaser"):
+        console.print(f"[bold red]Error:[/bold red] Invalid --price-basis {price_basis!r}. Choose 'producer' or 'purchaser'.")
+        raise typer.Exit(code=2)
+
+    dc_norm = demand_channel.strip().lower()
+    if dc_norm not in ("auto", "pce", "equipment"):
+        console.print(
+            f"[bold red]Error:[/bold red] Invalid --demand-channel {demand_channel!r}. Choose 'auto', 'pce', or 'equipment'."
+        )
+        raise typer.Exit(code=2)
+
+    if not (0.0 < unemployment < 0.5):
+        console.print(f"[bold red]Error:[/bold red] --unemployment must be in (0, 0.5), got {unemployment}.")
         raise typer.Exit(code=2)
 
     fips_list = _parse_fips_csv(fips)
@@ -449,6 +528,10 @@ def cmd_shock(
         amount=amount,
         rpc_method=rpc_norm,  # type: ignore[arg-type]
         flq_delta=flq_delta,
+        price_basis=pb_norm,  # type: ignore[arg-type]
+        demand_channel=dc_norm,  # type: ignore[arg-type]
+        apply_crowding_out=crowding_out,
+        unemployment_rate=unemployment,
         include_mrio=bool(mrio_list),
         mrio_fips=mrio_list,
         include_uncertainty=uq,
@@ -468,6 +551,302 @@ def cmd_shock(
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(res.model_dump_json(indent=2), encoding="utf-8")
         console.print(f"[green]Wrote JSON result to {out_path}[/green]")
+
+
+def _render_contribution_result(res: ContributionResult) -> None:
+    """Render Rich report for a ``ContributionResult``."""
+    target_desc = ", ".join(f"{t.code} ({t.name[:28]})" for t in res.target_sectors)
+    header = (
+        f"[bold cyan]{res.region_name}[/bold cyan] ([dim]{', '.join(res.region_fips)}[/dim])\n"
+        f"[bold]Target Sectors:[/bold] {target_desc}\n"
+        f"[bold]RPC:[/bold] {res.rpc_method.upper()}  |  "
+        f"[bold]Regional GDP Share:[/bold] {res.share_of_region_gdp_pct:.2f}%  |  "
+        f"[bold]Regional Jobs Share:[/bold] {res.share_of_region_employment_pct:.2f}%  |  "
+        f"[bold]Naive Overcount Avoided:[/bold] +{res.naive_overcount_pct:.1f}%"
+    )
+    console.print(Panel(header, title="OpenSAM HEM Industry Contribution Analysis", border_style="cyan"))
+
+    tbl = Table(title="Zero-Double-Counting Economic Contribution", box=box.ROUNDED)
+    tbl.add_column("Effect", style="bold")
+    tbl.add_column("Output", justify="right")
+    tbl.add_column("Jobs", justify="right")
+    tbl.add_column("Labor Income", justify="right")
+    tbl.add_column("Value Added (GDP)", justify="right")
+    for label, bd, style in (
+        ("Direct (Observed Baseline)", res.direct, ""),
+        ("Indirect (Backward Type I)", res.indirect, ""),
+        ("Induced (Household Loop)", res.induced, ""),
+        ("Total Contribution", res.total, "bold green"),
+    ):
+        tbl.add_row(
+            label,
+            _fmt_usd(bd.output),
+            f"{bd.employment:,.1f}",
+            _fmt_usd(bd.labor_income),
+            _fmt_usd(bd.value_added),
+            style=style,
+        )
+    console.print(tbl)
+
+    link_tbl = Table(title="HEM Multipliers & Miller-Lahr Linkages", box=box.ROUNDED)
+    link_tbl.add_column("Metric", style="bold")
+    link_tbl.add_column("Value", justify="right")
+    link_tbl.add_row("Contribution Output Multiplier", f"{res.contribution_output_multiplier:.3f}")
+    link_tbl.add_row("Contribution Employment Multiplier", f"{res.contribution_employment_multiplier:.3f}")
+    link_tbl.add_row("Backward Linkage (Leontief-SAM)", _fmt_usd(res.backward_linkage_usd))
+    link_tbl.add_row("Forward Linkage (Ghosh)", _fmt_usd(res.forward_linkage_usd))
+    link_tbl.add_row("Grand Total Fiscal Revenue", _fmt_usd(res.fiscal.grand_total))
+    console.print(link_tbl)
+
+
+@app.command("contribution")
+def cmd_contribution(
+    fips: Annotated[str, typer.Option("--fips", "-f", help="One or more comma-separated 5-digit FIPS codes.")],
+    sectors: Annotated[str, typer.Option("--sectors", "-i", help="One or more comma-separated BEA 402 sector codes.")],
+    rpc: Annotated[str, typer.Option("--rpc", help="RPC method: gravity, flq, aflq, or slq.")] = "gravity",
+    flq_delta: Annotated[float, typer.Option("--flq-delta", help="FLQ convexity parameter delta.")] = 0.25,
+    env: Annotated[bool, typer.Option("--env/--no-env", help="Include EPA USEEIO CO2e satellite.")] = True,
+    top_n: Annotated[int, typer.Option("--top-n", help="Number of top supported regional sectors to return.")] = 15,
+    json_out: Annotated[str | None, typer.Option("--json", help="Export ContributionResult JSON to path (or '-' for stdout).")] = None,
+) -> None:
+    """Run exact Hypothetical Extraction Method (HEM) Industry Contribution Analysis."""
+    rpc_norm = rpc.strip().lower()
+    if rpc_norm not in RPC_METHODS:
+        console.print(f"[bold red]Error:[/bold red] Invalid --rpc {rpc!r}. Choose from {', '.join(RPC_METHODS)}.")
+        raise typer.Exit(code=2)
+
+    fips_list = _parse_fips_csv(fips)
+    sector_list = [s.strip() for s in sectors.split(",") if s.strip()]
+    if not fips_list or not sector_list:
+        console.print("[bold red]Error:[/bold red] Provide valid --fips and --sectors values.")
+        raise typer.Exit(code=2)
+
+    res = run_industry_contribution(
+        fips=fips_list,
+        sector_codes=sector_list,
+        rpc_method=rpc_norm,  # type: ignore[arg-type]
+        flq_delta=flq_delta,
+        include_environment=env,
+        top_n=top_n,
+    )
+
+    if json_out == "-":
+        typer.echo(res.model_dump_json(indent=2))
+        return
+
+    _render_contribution_result(res)
+    if json_out:
+        out_path = Path(json_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(res.model_dump_json(indent=2), encoding="utf-8")
+        console.print(f"[green]Wrote JSON contribution result to {out_path}[/green]")
+
+
+def _render_lifecycle_result(res: LifecycleResult) -> None:
+    """Render Rich report for a ``LifecycleResult``."""
+    header = (
+        f"[bold cyan]{res.project_name}[/bold cyan]\n"
+        f"[bold]Region:[/bold] {res.region_name} ([dim]{', '.join(res.region_fips)}[/dim])  |  "
+        f"[bold]Horizon:[/bold] {res.horizon_years} yrs  |  "
+        f"[bold]Discount Rate:[/bold] {res.discount_rate:.1%}  |  "
+        f"[bold]RPC:[/bold] {res.rpc_method.upper()}"
+    )
+    console.print(Panel(header, title="OpenSAM Multi-Year Project Lifecycle & Social NPV", border_style="cyan"))
+
+    sum_tbl = Table(title="Cumulative & Discounted Social NPV Summary", box=box.ROUNDED)
+    sum_tbl.add_column("Metric", style="bold")
+    sum_tbl.add_column("Undiscounted", justify="right")
+    sum_tbl.add_column(f"NPV ({res.discount_rate:.1%})", justify="right", style="bold green")
+    sum_tbl.add_row("Total Output", _fmt_usd(res.cumulative_total_output), _fmt_usd(res.npv_output))
+    sum_tbl.add_row("Value Added (GDP)", _fmt_usd(res.cumulative_value_added), _fmt_usd(res.npv_value_added))
+    sum_tbl.add_row("Labor Income", _fmt_usd(res.cumulative_labor_income), _fmt_usd(res.npv_labor_income))
+    sum_tbl.add_row("Fiscal Tax Revenue", _fmt_usd(res.cumulative_fiscal.grand_total), _fmt_usd(res.npv_fiscal_total))
+    if res.npv_constrained_output is not None and res.cumulative_constrained_output is not None:
+        sum_tbl.add_row(
+            f"CGE-Lite Constrained Output (avg phi={res.avg_crowding_out_phi or 0.0:.1%})",
+            _fmt_usd(res.cumulative_constrained_output),
+            _fmt_usd(res.npv_constrained_output),
+            style="cyan",
+        )
+    sum_tbl.add_row("Peak Construction Jobs", f"{res.peak_construction_jobs:,.1f}", "—")
+    sum_tbl.add_row("Steady-State Permanent Jobs", f"{res.steady_state_permanent_jobs:,.1f}", "—")
+    sum_tbl.add_row("Cumulative Lifecycle CO2e", f"{res.cumulative_co2e_mt:,.1f} MT", "—")
+    console.print(sum_tbl)
+
+    yr_tbl = Table(title="Annual Trajectory", box=box.ROUNDED)
+    yr_tbl.add_column("Year", justify="right", style="cyan")
+    yr_tbl.add_column("Phase")
+    yr_tbl.add_column("Total Output", justify="right")
+    yr_tbl.add_column("Temp Jobs", justify="right")
+    yr_tbl.add_column("Perm Jobs", justify="right")
+    yr_tbl.add_column("Fiscal", justify="right")
+    yr_tbl.add_column("PV Output", justify="right", style="bold")
+    for y in res.yearly:
+        yr_tbl.add_row(
+            f"Y{y.year}",
+            ", ".join(y.phase_types).upper() or "—",
+            _fmt_usd(y.total.output),
+            f"{y.temporary_jobs:,.1f}",
+            f"{y.permanent_jobs:,.1f}",
+            _fmt_usd(y.fiscal.grand_total),
+            _fmt_usd(y.discounted_output),
+        )
+    console.print(yr_tbl)
+
+
+@app.command("lifecycle")
+def cmd_lifecycle(
+    preset: Annotated[
+        str | None,
+        typer.Option("--preset", "-p", help="Built-in lifecycle preset ID (e.g. ai_datacenter_10yr)."),
+    ] = None,
+    list_presets: Annotated[
+        bool,
+        typer.Option("--list-presets", help="List all built-in multi-year lifecycle presets and exit."),
+    ] = False,
+    fips: Annotated[str | None, typer.Option("--fips", "-f", help="Optional override for comma-separated 5-digit FIPS codes.")] = None,
+    rpc: Annotated[str | None, typer.Option("--rpc", help="Optional override for RPC method (gravity, flq, aflq, slq).")] = None,
+    discount_rate: Annotated[float | None, typer.Option("--discount-rate", help="Optional override for annual social discount rate.")] = None,
+    crowding_out: Annotated[bool, typer.Option("--crowding-out/--no-crowding-out", help="Enable CGE-Lite supply-constrained crowding-out.")] = True,
+    unemployment: Annotated[float | None, typer.Option("--unemployment", help="Optional override for regional unemployment rate.")] = None,
+    env: Annotated[bool, typer.Option("--env/--no-env", help="Include EPA USEEIO CO2e trajectory.")] = True,
+    json_out: Annotated[str | None, typer.Option("--json", help="Export LifecycleResult JSON to path (or '-' for stdout).")] = None,
+) -> None:
+    """Simulate a multi-year CapEx -> OpEx capital project lifecycle with NPV and CGE-Lite bounds."""
+    if list_presets:
+        presets = list_lifecycle_presets()
+        if json_out == "-":
+            typer.echo(json.dumps(presets, indent=2))
+            return
+        tbl = Table(title="OpenSAM Built-in Multi-Year Lifecycle Presets", box=box.ROUNDED)
+        tbl.add_column("Preset ID", style="bold cyan")
+        tbl.add_column("Name")
+        tbl.add_column("Default FIPS")
+        tbl.add_column("Horizon", justify="right")
+        tbl.add_column("Discount", justify="right")
+        for key, meta in presets.items():
+            tbl.add_row(
+                key,
+                str(meta["name"]),
+                ", ".join(meta["fips"]),
+                f"{meta['horizon_years']} yrs",
+                f"{float(meta['discount_rate']):.1%}",
+            )
+        console.print(tbl)
+        return
+
+    if not preset or preset not in LIFECYCLE_PRESETS:
+        available = ", ".join(sorted(LIFECYCLE_PRESETS))
+        console.print(
+            f"[bold red]Error:[/bold red] Provide a valid --preset ({available}) or use --list-presets."
+        )
+        raise typer.Exit(code=2)
+
+    spec = get_lifecycle_preset(preset)
+    if fips:
+        spec.fips = _parse_fips_csv(fips)
+    if rpc:
+        rpc_norm = rpc.strip().lower()
+        if rpc_norm not in RPC_METHODS:
+            console.print(f"[bold red]Error:[/bold red] Invalid --rpc {rpc!r}.")
+            raise typer.Exit(code=2)
+        spec.rpc_method = rpc_norm  # type: ignore[assignment]
+    if discount_rate is not None:
+        spec.discount_rate = float(discount_rate)
+    spec.include_supply_constraint = crowding_out
+    if unemployment is not None:
+        spec.crowding_out_config = spec.crowding_out_config.model_copy(
+            update={"unemployment_rate": float(unemployment)}
+        )
+    spec.include_environment = env
+
+    res = run_lifecycle_scenario(spec)
+
+    if json_out == "-":
+        typer.echo(res.model_dump_json(indent=2))
+        return
+
+    _render_lifecycle_result(res)
+    if json_out:
+        out_path = Path(json_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(res.model_dump_json(indent=2), encoding="utf-8")
+        console.print(f"[green]Wrote JSON lifecycle result to {out_path}[/green]")
+
+
+def _render_margin_split(split: MarginSplit) -> None:
+    """Render Rich table for a BEA 2017 ``MarginSplit``."""
+    tbl = Table(
+        title=f"BEA 2017 Purchaser-to-Producer Margin Split — {split.code} ({split.name})",
+        box=box.ROUNDED,
+    )
+    tbl.add_column("Component", style="bold")
+    tbl.add_column("BEA Code", style="cyan")
+    tbl.add_column("Share", justify="right")
+    tbl.add_row("Producer Value (Factory/Service Gate)", split.code, f"{split.producer_share:.2%}", style="bold green")
+    tbl.add_row("Wholesale Trade Margin", split.wholesale_sector_code or "—", f"{split.wholesale_share:.2%}")
+    tbl.add_row("Retail Trade Margin", split.retail_sector_code or "—", f"{split.retail_share:.2%}")
+    tbl.add_row("Truck Freight Margin", "484000", f"{split.truck_share:.2%}")
+    tbl.add_row("Rail Freight Margin", "482000", f"{split.rail_share:.2%}")
+    tbl.add_row("Water Freight Margin", "483000", f"{split.water_share:.2%}")
+    tbl.add_row("Air Freight Margin", "481000", f"{split.air_share:.2%}")
+    tbl.add_row("Pipeline Freight Margin", "486000", f"{split.pipeline_share:.2%}")
+    tbl.add_row("Total Trade & Transport Margin", "—", f"{split.total_margin_share:.2%}", style="bold")
+    console.print(tbl)
+
+
+@app.command("margins")
+def cmd_margins(
+    sector: Annotated[str, typer.Option("--sector", "-i", help="BEA 402 detail industry code (e.g. 325412, 336111, 541511).")],
+    channel: Annotated[str, typer.Option("--channel", "--demand-channel", help="BEA final-demand channel: auto, pce, or equipment.")] = "auto",
+    json_out: Annotated[str | None, typer.Option("--json", help="Export MarginSplit JSON to path (or '-' for stdout).")] = None,
+) -> None:
+    """Inspect BEA 2017 Benchmark Purchaser-to-Producer price margins for a BEA 402 sector."""
+    ch_norm = channel.strip().lower()
+    if ch_norm not in ("auto", "pce", "equipment"):
+        console.print(f"[bold red]Error:[/bold red] Invalid --channel {channel!r}. Choose 'auto', 'pce', or 'equipment'.")
+        raise typer.Exit(code=2)
+
+    try:
+        split = get_margin_split(sector.strip(), demand_channel=ch_norm)  # type: ignore[arg-type]
+    except KeyError as exc:
+        console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if json_out == "-":
+        typer.echo(split.model_dump_json(indent=2))
+        return
+
+    _render_margin_split(split)
+    if json_out:
+        out_path = Path(json_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(split.model_dump_json(indent=2), encoding="utf-8")
+        console.print(f"[green]Wrote JSON margin split to {out_path}[/green]")
+
+
+@app.command("mcp")
+def cmd_mcp(
+    list_tools: Annotated[
+        bool,
+        typer.Option("--list-tools", help="Print all registered MCP tools and exit without blocking stdin."),
+    ] = False,
+) -> None:
+    """Launch the OpenSAM MCP 2024-11-05 JSON-RPC 2.0 stdio server."""
+    from opensam.ai.mcp_server import MCP_TOOLS
+    from opensam.ai.mcp_server import main as mcp_main
+
+    if list_tools:
+        tbl = Table(title=f"OpenSAM MCP Tools ({len(MCP_TOOLS)} registered)", box=box.ROUNDED)
+        tbl.add_column("#", justify="right", style="dim")
+        tbl.add_column("Tool Name", style="bold cyan")
+        tbl.add_column("Description")
+        for idx, tool in enumerate(MCP_TOOLS, start=1):
+            tbl.add_row(str(idx), str(tool["name"]), str(tool["description"])[:96])
+        console.print(tbl)
+        return
+
+    mcp_main()
 
 
 @app.command("compare-rpc")

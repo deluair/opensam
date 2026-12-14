@@ -614,6 +614,9 @@ def test_mcp_tools_list_and_non_solver_tools() -> None:
         "parse_natural_language_shock",
         "compare_rpc_methods",
         "get_county_audit",
+        "run_industry_contribution",
+        "run_lifecycle_scenario",
+        "get_bea_margin_split",
     ]
     for tool in tools:
         assert tool["inputSchema"]["type"] == "object"

@@ -1,6 +1,6 @@
 ---
 name: opensam
-description: Compute verified US county and state economic impact multipliers (output, jobs, labor income, GDP, federal/state/local taxes, EPA CO2e emissions, MRIO commuting spillovers, and 90% CIs) using OpenSAM instead of guessing multipliers from memory.
+description: Compute verified US county and state economic impact multipliers (output, jobs, labor income, GDP, federal/state/local taxes, EPA CO2e emissions, MRIO commuting spillovers, purchaser-price margining, HEM industry contribution, multi-year lifecycle NPV, CGE-Lite crowding-out, and 90% CIs) using OpenSAM instead of guessing multipliers from memory.
 ---
 
 # OpenSAM Economic Impact Skill
@@ -16,6 +16,9 @@ Use this skill whenever a user asks for the economic, employment, GDP, fiscal ta
 - Natural-language economic prompts where industry codes or county FIPS are not yet specified (`parse_natural_language_shock`).
 - Methodology sensitivity checks comparing Doubly-Constrained Gravity vs Flegg FLQ vs AFLQ vs SLQ (`compare_rpc_methods`).
 - Data quality, BEA 2025 reconciliation, LP unsuppression, or LODES8 commuting retention audits (`get_county_audit`).
+- Retail / delivered / capital-equipment expenditures that must be unmargined from purchaser to producer prices (`sam.margin_split`, `price_basis='purchaser'`).
+- Industry-contribution or economic-base questions ("what share of Durham GDP is pharma / life sciences?") via zero-double-counting HEM (`sam.contribution`).
+- Multi-year CapEx→OpEx project NPV with temporary-vs-permanent job separation and labor-market crowding-out (`sam.lifecycle`, `crowding_out=True`).
 
 ## 2. Standard 4-Step Agent Workflow
 
@@ -61,11 +64,29 @@ Add to `.mcp.json` (zero extra dependencies — pure Python stdlib JSON-RPC 2.0)
 | `triangle_biotech_campus` | Annual $250M RTP biomanufacturing | Durham `37063` -> `37183, 37135` | `325412`, `325414`, `541700` |
 | `ev_battery_supply_chain` | Annual $400M Piedmont Triad battery plant | Randolph `37151` -> `37081, 37037, 37067` | `335911`, `336320`, `335312`, `33329A` |
 
+### Built-In Multi-Year Lifecycle Presets (`sam.lifecycle`)
+
+| Preset ID | Framing | Region | Horizon / Discount |
+| :--- | :--- | :--- | :--- |
+| `ai_datacenter_10yr` | $500M CapEx buildout -> $100M/yr OpEx | Wake `37183` | 10 yr @ 3.5% (OMB A-4) |
+| `triangle_biomanufacturing_10yr` | $300M biopharma facility -> $250M/yr production | Durham `37063` | 10 yr @ 3.5% (OMB A-4) |
+
+### v0.2.0 SDK-Only Features (no CLI/REST command)
+
+Use the Python SDK (`from opensam import OpenSAM`) for these:
+
+- `sam.margin_split(sector_code)` + `sam.shock(..., price_basis="purchaser")` — BEA 2017 purchaser-to-producer margining.
+- `sam.contribution(fips, sectors)` — HEM / Modified-SAM industry contribution (zero double-counting).
+- `sam.lifecycle(preset_id)` — multi-year CapEx/OpEx lifecycle NPV with CGE-Lite bounds.
+- `sam.shock(..., crowding_out=True)` — CGE-Lite labor-market crowding-out.
+- `sam.states()` / `sam.counties(state=...)` — multi-state discovery (CA, DC, NC, NY, TN, TX).
+
 ## 5. CLI Fallback (When MCP Is Not Mounted)
 
 ```bash
 uv run opensam sectors --query "data center"
 uv run opensam counties --state NC
+uv run opensam fetch --state TN --counties 47093     # on-demand any of 50 states + DC
 uv run opensam shock --fips 37063 --sector 325412 --output 250000000 --rpc gravity --mrio 37183,37135
 uv run opensam compare-rpc --fips 37183 --sector 541511 --output 100000000
 ```

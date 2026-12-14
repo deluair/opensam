@@ -31,8 +31,19 @@ from opensam.ai.scenarios import (
     list_scenario_presets,
     run_composite_scenario,
 )
+from opensam.engine.contribution import ContributionResult, run_industry_contribution
+from opensam.engine.dynamic import (
+    LifecycleRequest,
+    LifecycleResult,
+    get_lifecycle_preset,
+    list_lifecycle_presets,
+    run_lifecycle_scenario,
+)
+from opensam.engine.margins import MarginSplit, get_margin_split
 from opensam.engine.sam import RegionalSAMEngine, get_sam_engine
 from opensam.schemas import (
+    DemandChannel,
+    PriceBasis,
     RPCMethod,
     RPCMethodComparison,
     ShockRequest,
@@ -59,6 +70,16 @@ def _normalize_optional_fips(fips: str | Sequence[str] | None) -> list[str]:
     else:
         items = [str(part).strip() for part in fips if str(part).strip()]
     return [code.zfill(5) for code in dict.fromkeys(items)]
+
+
+def _normalize_sectors(sectors: str | Sequence[str]) -> list[str]:
+    if isinstance(sectors, str):
+        items = [part.strip() for part in sectors.split(",") if part.strip()]
+    else:
+        items = [str(part).strip() for part in sectors if str(part).strip()]
+    if not items:
+        raise ValueError("At least one BEA 402 detail sector code is required.")
+    return list(dict.fromkeys(items))
 
 
 def _resolve_shock_magnitude(
@@ -112,6 +133,10 @@ class OpenSAM:
         labor_income: float | None = None,
         rpc: RPCMethod = "gravity",
         flq_delta: float = 0.25,
+        price_basis: PriceBasis = "producer",
+        demand_channel: DemandChannel = "auto",
+        crowding_out: bool = False,
+        unemployment_rate: float = 0.038,
         mrio: str | Sequence[str] | None = None,
         uncertainty: bool = False,
         mc_draws: int = 80,
@@ -128,6 +153,11 @@ class OpenSAM:
             labor_income: Direct labor income shock in USD.
             rpc: Regional Purchase Coefficient method (``gravity``, ``flq``, ``aflq``, ``slq``).
             flq_delta: Flegg FLQ convexity parameter in ``(0, 1)``.
+            price_basis: ``'producer'`` (factory/service-gate, default) or ``'purchaser'``
+                (retail/delivered expenditure automatically unmargined via BEA 2017 tables).
+            demand_channel: BEA margin channel (``'auto'``, ``'pce'``, ``'equipment'``).
+            crowding_out: Enable CGE-Lite labor-market crowding-out bounds (Bartik 2012).
+            unemployment_rate: Local unemployment rate for CGE-Lite crowding-out (default 3.8%).
             mrio: Optional spillover county FIPS code(s) for coupled multi-county MRIO.
             uncertainty: Enable Monte Carlo 90% confidence intervals.
             mc_draws: Number of Monte Carlo draws when ``uncertainty=True``.
@@ -148,6 +178,10 @@ class OpenSAM:
             amount=amount,
             rpc_method=rpc,
             flq_delta=flq_delta,
+            price_basis=price_basis,
+            demand_channel=demand_channel,
+            apply_crowding_out=crowding_out,
+            unemployment_rate=unemployment_rate,
             include_mrio=bool(mrio_list),
             mrio_fips=mrio_list,
             include_uncertainty=uncertainty,
@@ -156,6 +190,107 @@ class OpenSAM:
             include_environment=environment,
         )
         return self.engine.solve_shock(req)
+
+    def contribution(
+        self,
+        fips: str | Sequence[str],
+        sectors: str | Sequence[str],
+        rpc_method: RPCMethod = "gravity",
+        *,
+        flq_delta: float = 0.25,
+        include_environment: bool = True,
+        top_n: int = 15,
+    ) -> ContributionResult:
+        """Run exact HEM / Modified-SAM Industry Contribution Analysis (zero double-counting).
+
+        Args:
+            fips: One or more 5-digit county FIPS codes (or state FIPS ending in ``000``).
+            sectors: One or more BEA 402 detail industry codes (string or sequence).
+            rpc_method: Regional Purchase Coefficient method (default ``'gravity'``).
+            flq_delta: Flegg FLQ convexity parameter when using FLQ/AFLQ.
+            include_environment: Include EPA USEEIO v1.3.0 carbon satellite.
+            top_n: Number of top supported non-target regional sectors to return.
+        """
+        fips_list = _normalize_fips(fips)
+        sector_list = _normalize_sectors(sectors)
+        return run_industry_contribution(
+            fips=fips_list,
+            sector_codes=sector_list,
+            rpc_method=rpc_method,
+            flq_delta=flq_delta,
+            include_environment=include_environment,
+            top_n=top_n,
+            engine=self.engine,
+        )
+
+    def lifecycle(
+        self,
+        preset_or_request: str | LifecycleRequest,
+        apply_crowding_out: bool | None = None,
+        *,
+        fips: str | Sequence[str] | None = None,
+        rpc_method: RPCMethod | None = None,
+        discount_rate: float | None = None,
+        unemployment_rate: float | None = None,
+        include_environment: bool | None = None,
+    ) -> LifecycleResult:
+        """Simulate a multi-year capital project lifecycle with real social NPV & CGE-Lite bounds.
+
+        Args:
+            preset_or_request: Built-in preset name (e.g. ``'ai_datacenter_10yr'``,
+                ``'triangle_biomanufacturing_10yr'``) or custom ``LifecycleRequest``.
+            apply_crowding_out: Override ``include_supply_constraint`` when specified.
+            fips: Optional override for target county/state FIPS code(s).
+            rpc_method: Optional override for RPC method.
+            discount_rate: Optional override for annual real discount rate.
+            unemployment_rate: Optional override for CGE-Lite unemployment rate.
+            include_environment: Optional override for EPA USEEIO carbon trajectory.
+        """
+        spec = (
+            get_lifecycle_preset(preset_or_request)
+            if isinstance(preset_or_request, str)
+            else preset_or_request.model_copy(deep=True)
+        )
+        if fips is not None:
+            spec.fips = _normalize_fips(fips)
+        if rpc_method is not None:
+            spec.rpc_method = rpc_method
+        if discount_rate is not None:
+            spec.discount_rate = float(discount_rate)
+        if apply_crowding_out is not None:
+            spec.include_supply_constraint = bool(apply_crowding_out)
+        if unemployment_rate is not None:
+            spec.crowding_out_config = spec.crowding_out_config.model_copy(
+                update={"unemployment_rate": float(unemployment_rate)}
+            )
+        if include_environment is not None:
+            spec.include_environment = bool(include_environment)
+        return run_lifecycle_scenario(spec, engine=self.engine)
+
+    def margin_split(
+        self,
+        sector_code: str,
+        demand_channel: DemandChannel = "auto",
+    ) -> MarginSplit:
+        """Return the BEA 2017 purchaser-to-producer price margin split for a BEA 402 sector."""
+        return get_margin_split(str(sector_code).strip(), demand_channel=demand_channel)
+
+    def states(self) -> list[str]:
+        """Return sorted 2-letter abbreviations of all built states ready for modeling."""
+        return self.engine.regionalizer.list_available_states()
+
+    list_states = states
+
+    def counties(self, state: str | None = None) -> list[dict[str, Any]]:
+        """Return county & statewide macro metadata dicts for one or all built states."""
+        df = self.engine.regionalizer.available_counties(state=state)
+        return df.to_dict(orient="records")
+
+    list_counties = counties
+
+    def list_lifecycle_presets(self) -> dict[str, dict[str, Any]]:
+        """Return metadata dictionary for all built-in multi-year lifecycle presets."""
+        return list_lifecycle_presets()
 
     def parse(self, prompt: str) -> dict[str, Any]:
         """Deterministically parse a plain-English shock prompt without solving it."""

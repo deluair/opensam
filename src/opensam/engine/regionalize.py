@@ -9,6 +9,7 @@ MRIO trade and commuting share tensors.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,6 +19,7 @@ import duckdb
 import numpy as np
 import pandas as pd
 
+from opensam.engine.fiscal import STATE_FIPS_TO_ABBR as _ALL_STATE_FIPS_TO_ABBR
 from opensam.engine.gravity_rpc import (
     compute_distance_matrix,
     compute_state_gravity_trade,
@@ -32,6 +34,10 @@ from opensam.schemas import (
     COUNTY_HOUSEHOLDS_PARQUET,
     COUNTY_INDUSTRY_PARQUET,
     COUNTY_MACRO_PARQUET,
+    COUNTY_UNSUPPRESS_REPORT_JSON,
+    PROCESSED_DIR,
+    ROOT_DIR,
+    STATE_REGISTRY_JSON,
     RPCMethod,
 )
 
@@ -81,9 +87,9 @@ HOUSEHOLD_BRACKET_MIDPOINTS_USD = np.array(
 # US Personal Income / GDP ratio (BEA NIPA 2025 benchmark ~0.835)
 US_PI_TO_GDP_RATIO = 0.835
 
-STATE_FIPS_TO_ABBR: dict[str, str] = {
-    "37": "NC",
-}
+# Complete 50-state + DC FIPS-to-abbreviation registry
+STATE_FIPS_TO_ABBR: dict[str, str] = dict(_ALL_STATE_FIPS_TO_ABBR)
+ABBR_TO_STATE_FIPS: dict[str, str] = {abbr: fips for fips, abbr in STATE_FIPS_TO_ABBR.items()}
 
 
 def _read_parquet(path: Path) -> pd.DataFrame:
@@ -664,8 +670,24 @@ class RegionalModelData:
 
 
 @dataclass
+class _LoadedStateTables:
+    """Cached raw county tables and artifact metadata for one built US state / DC."""
+
+    state_abbr: str
+    state_prefix: str
+    ind_df: pd.DataFrame
+    gdp_df: pd.DataFrame
+    macro_df: pd.DataFrame
+    hh_df: pd.DataFrame
+    comm_df: pd.DataFrame
+    ind_path: Path | None = None
+    report_path: Path | None = None
+    data_vintages: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
 class _StatePrecomputed:
-    """Cached per-state 100-county x 402-sector accounts and distance matrix."""
+    """Cached per-state (or multi-state union) county x 402-sector accounts & distances."""
 
     state_prefix: str
     state_abbr: str
@@ -684,8 +706,31 @@ class _StatePrecomputed:
     gravity_cache: dict[float, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
 
 
+def _normalize_state_key(state_or_fips: str) -> tuple[str, str]:
+    """Normalize a 2-letter USPS abbr (e.g. 'TN') or 2/5-digit FIPS ('47'/'47093') -> (abbr, prefix)."""
+    raw = str(state_or_fips).strip()
+    if not raw:
+        raise ValueError("State identifier cannot be empty.")
+    upper = raw.upper()
+    if upper in ABBR_TO_STATE_FIPS:
+        return upper, ABBR_TO_STATE_FIPS[upper]
+    digits = raw.zfill(2) if len(raw) <= 2 else raw.zfill(5)[:2]
+    if digits in STATE_FIPS_TO_ABBR:
+        return STATE_FIPS_TO_ABBR[digits], digits
+    raise ValueError(
+        f"Unsupported state identifier {state_or_fips!r}. "
+        "Expected a 2-letter US state/DC code or 2-digit/5-digit FIPS."
+    )
+
+
+def _pick_newest_artifact(directory: Path, pattern: str) -> Path | None:
+    """Return the newest matching artifact path (preferring highest year suffix) or None."""
+    matches = sorted(directory.glob(pattern))
+    return matches[-1] if matches else None
+
+
 class Regionalizer:
-    """Builds regionalized 402-sector I-O models and MRIO trade tensors for NC counties."""
+    """Builds regionalized 402-sector I-O models and MRIO trade tensors across all built US states."""
 
     def __init__(
         self,
@@ -698,37 +743,45 @@ class Regionalizer:
         county_households_path: Path = COUNTY_HOUSEHOLDS_PARQUET,
         county_commuting_path: Path = COUNTY_COMMUTING_PARQUET,
         county_geo_path: Path = COUNTY_GEO_PARQUET,
+        processed_dir: Path | None = None,
+        state_registry_path: Path | None = None,
     ) -> None:
         self.nat = national_io if national_io is not None else NationalIOModel(year=2025)
         self.crosswalk_df = _read_parquet(crosswalk_path)
-        self.county_ind_df = _read_parquet(county_industry_path)
-        self.county_gdp_df = _read_parquet(county_gdp_path)
-        self.county_macro_df = _read_parquet(county_macro_path)
-        self.county_hh_df = _read_parquet(county_households_path)
-        self.county_comm_df = _read_parquet(county_commuting_path)
         self.county_geo_df = _read_parquet(county_geo_path)
+        self.county_geo_df["fips"] = self.county_geo_df["fips"].astype(str).str.zfill(5)
 
-        # Normalize FIPS strings to 5-digit zero-padded strings
-        for df, col in (
-            (self.county_ind_df, "fips"),
-            (self.county_gdp_df, "fips"),
-            (self.county_macro_df, "fips"),
-            (self.county_hh_df, "fips"),
-            (self.county_geo_df, "fips"),
-        ):
-            df[col] = df[col].astype(str).str.zfill(5)
-        self.county_comm_df["work_fips"] = self.county_comm_df["work_fips"].astype(str).str.zfill(5)
-        self.county_comm_df["home_fips"] = self.county_comm_df["home_fips"].astype(str).str.zfill(5)
+        self._processed_dir: Path = (
+            processed_dir if processed_dir is not None else PROCESSED_DIR
+        )
+        self._state_registry_path: Path = (
+            state_registry_path
+            if state_registry_path is not None
+            else (
+                self._processed_dir / "state_registry.json"
+                if processed_dir is not None
+                else STATE_REGISTRY_JSON
+            )
+        )
+        self._nc_override_paths: dict[str, Path] = {
+            "industry": county_industry_path,
+            "gdp_by_sector": county_gdp_path,
+            "macro": county_macro_path,
+            "households": county_households_path,
+            "commuting": county_commuting_path,
+            "report": COUNTY_UNSUPPRESS_REPORT_JSON,
+        }
+        self._has_custom_nc_paths: bool = any(
+            (
+                county_industry_path != COUNTY_INDUSTRY_PARQUET,
+                county_gdp_path != COUNTY_GDP_BY_SECTOR_PARQUET,
+                county_macro_path != COUNTY_MACRO_PARQUET,
+                county_households_path != COUNTY_HOUSEHOLDS_PARQUET,
+                county_commuting_path != COUNTY_COMMUTING_PARQUET,
+            )
+        )
 
         self._mapper = _NAICSToBEAMapper(self.crosswalk_df, self.nat.sectors_df)
-        self._macro_by_fips = self.county_macro_df.set_index("fips")
-        self._hh_by_fips = self.county_hh_df.set_index("fips")
-        self._ind_by_fips: dict[str, pd.DataFrame] = {
-            str(k): grp for k, grp in self.county_ind_df.groupby("fips", sort=False)
-        }
-        self._gdp_by_fips: dict[str, pd.DataFrame] = {
-            str(k): grp for k, grp in self.county_gdp_df.groupby("fips", sort=False)
-        }
 
         # National USD reference vectors (NPZ stores millions of 2025 USD)
         self._nat_x_usd = self.nat.x * 1e6
@@ -748,12 +801,277 @@ class Regionalizer:
         self._betas = sector_distance_decay(
             self.nat.codes, self.nat.sectors_df["sector_group"].astype(str).tolist()
         )
+
+        # Multi-state lazy cache containers (backwards-compatible merged views updated on load_state)
+        self._loaded_states: dict[str, _LoadedStateTables] = {}
         self._state_cache: dict[str, _StatePrecomputed] = {}
 
-    def available_counties(self) -> pd.DataFrame:
-        """Return available county & statewide FIPS metadata table."""
-        cols = ["fips", "name", "gdp_2025_k", "personal_income_2025_k", "population_2025"]
-        return self.county_macro_df[cols].sort_values("fips").reset_index(drop=True)
+        self.county_ind_df = pd.DataFrame(columns=["fips", "naics", "employment", "labor_income_usd"])
+        self.county_gdp_df = pd.DataFrame(columns=["fips", "naics2", "gdp_2025_k"])
+        self.county_macro_df = pd.DataFrame(columns=["fips", "name"])
+        self.county_hh_df = pd.DataFrame(columns=["fips"])
+        self.county_comm_df = pd.DataFrame(columns=["work_fips", "home_fips"])
+        self._macro_by_fips = self.county_macro_df.set_index("fips")
+        self._hh_by_fips = self.county_hh_df.set_index("fips")
+        self._ind_by_fips: dict[str, pd.DataFrame] = {}
+        self._gdp_by_fips: dict[str, pd.DataFrame] = {}
+
+        # Eagerly load NC if present (100% backwards-compatible with v0.1 tests & direct attrs)
+        if self._has_custom_nc_paths or "NC" in self.list_available_states():
+            self.load_state("NC")
+
+    def _read_state_registry(self) -> dict[str, dict[str, Any]]:
+        """Read ``state_registry.json`` if present, returning the ``states`` mapping."""
+        if not self._state_registry_path.exists():
+            return {}
+        try:
+            raw = json.loads(self._state_registry_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        states = raw.get("states", {})
+        return states if isinstance(states, dict) else {}
+
+    def _resolve_artifact_path(self, raw_path: str | Path) -> Path:
+        p = Path(raw_path)
+        if p.is_absolute():
+            return p
+        # Resolve relative to repo root first, then processed_dir parent fallback
+        candidate = ROOT_DIR / p
+        if candidate.exists():
+            return candidate
+        alt = self._processed_dir / p.name
+        return alt if alt.exists() else candidate
+
+    def _resolve_state_artifacts(
+        self,
+        state_abbr: str,
+    ) -> tuple[dict[str, Path], dict[str, str]]:
+        """Resolve all 5 required parquet artifacts + report path for a state."""
+        st, _ = _normalize_state_key(state_abbr)
+        st_low = st.lower()
+
+        if st == "NC" and self._has_custom_nc_paths:
+            return dict(self._nc_override_paths), {}
+
+        registry = self._read_state_registry()
+        entry = registry.get(st)
+        vintages: dict[str, str] = {}
+        paths: dict[str, Path] = {}
+
+        if isinstance(entry, dict):
+            raw_v = entry.get("data_vintages", {})
+            if isinstance(raw_v, dict):
+                vintages = {str(k): str(v) for k, v in raw_v.items()}
+            art = entry.get("artifacts", {})
+            if isinstance(art, dict):
+                for key in ("industry", "gdp_by_sector", "macro", "households", "commuting", "report"):
+                    if art.get(key):
+                        paths[key] = self._resolve_artifact_path(art[key])
+
+        # Fill any missing paths from processed_dir naming conventions (supports 2025 & 2024)
+        fallback_patterns = {
+            "industry": (f"county_industry_{st_low}_2025.parquet", f"county_industry_{st_low}_*.parquet"),
+            "gdp_by_sector": (
+                f"county_gdp_by_sector_{st_low}_2025.parquet",
+                f"county_gdp_by_sector_{st_low}_*.parquet",
+            ),
+            "macro": (f"county_macro_{st_low}_2025.parquet", f"county_macro_{st_low}_*.parquet"),
+            "households": (
+                f"county_households_{st_low}_2024.parquet",
+                f"county_households_{st_low}_*.parquet",
+            ),
+            "commuting": (
+                f"county_commuting_{st_low}_2024.parquet",
+                f"county_commuting_{st_low}_*.parquet",
+            ),
+            "report": (
+                f"county_unsuppress_report_{st_low}.json",
+                f"county_unsuppress_report_{st_low}*.json",
+            ),
+        }
+        for key, (preferred, glob_pat) in fallback_patterns.items():
+            if key in paths and paths[key].exists():
+                continue
+            cand = self._processed_dir / preferred
+            if cand.exists():
+                paths[key] = cand
+            else:
+                found = _pick_newest_artifact(self._processed_dir, glob_pat)
+                if found is not None:
+                    paths[key] = found
+
+        return paths, vintages
+
+    def list_available_states(self) -> list[str]:
+        """Return sorted 2-letter USPS abbreviations of all built states ready for modeling."""
+        candidates: set[str] = set(self._loaded_states.keys())
+        registry = self._read_state_registry()
+        for st in registry:
+            upper = str(st).strip().upper()
+            if upper in ABBR_TO_STATE_FIPS:
+                candidates.add(upper)
+
+        if self._processed_dir.exists():
+            for p in self._processed_dir.glob("county_macro_*_*.parquet"):
+                parts = p.stem.split("_")
+                # Expected stem: county_macro_{st}_{year}
+                if len(parts) >= 4:
+                    st = parts[2].upper()
+                    if st in ABBR_TO_STATE_FIPS:
+                        candidates.add(st)
+
+        required = ("industry", "gdp_by_sector", "macro", "households", "commuting")
+        available: list[str] = []
+        for st in sorted(candidates):
+            if st in self._loaded_states:
+                available.append(st)
+                continue
+            paths, _ = self._resolve_state_artifacts(st)
+            if all(k in paths and paths[k].exists() for k in required):
+                available.append(st)
+        return available
+
+    def load_state(self, state_abbr: str) -> _LoadedStateTables:
+        """Lazily load and cache all county tables for ``state_abbr`` (2-letter code or FIPS)."""
+        st, prefix = _normalize_state_key(state_abbr)
+        cached = self._loaded_states.get(st)
+        if cached is not None:
+            return cached
+
+        paths, vintages = self._resolve_state_artifacts(st)
+        required = ("industry", "gdp_by_sector", "macro", "households", "commuting")
+        missing = [k for k in required if k not in paths or not paths[k].exists()]
+        if missing:
+            avail = self.list_available_states()
+            raise FileNotFoundError(
+                f"State {st!r} (FIPS {prefix}) is not built on disk (missing artifacts: {missing}). "
+                f"Built states available: {avail}. "
+                f"Run `opensam fetch-state {st}` or `ensure_state_data({st!r})` to build it."
+            )
+
+        ind_df = _read_parquet(paths["industry"])
+        gdp_df = _read_parquet(paths["gdp_by_sector"])
+        macro_df = _read_parquet(paths["macro"])
+        hh_df = _read_parquet(paths["households"])
+        comm_df = _read_parquet(paths["commuting"])
+
+        for df, col in (
+            (ind_df, "fips"),
+            (gdp_df, "fips"),
+            (macro_df, "fips"),
+            (hh_df, "fips"),
+        ):
+            df[col] = df[col].astype(str).str.zfill(5)
+        comm_df["work_fips"] = comm_df["work_fips"].astype(str).str.zfill(5)
+        comm_df["home_fips"] = comm_df["home_fips"].astype(str).str.zfill(5)
+
+        report_p = paths.get("report")
+        loaded = _LoadedStateTables(
+            state_abbr=st,
+            state_prefix=prefix,
+            ind_df=ind_df,
+            gdp_df=gdp_df,
+            macro_df=macro_df,
+            hh_df=hh_df,
+            comm_df=comm_df,
+            ind_path=paths["industry"],
+            report_path=report_p if (report_p is not None and report_p.exists()) else None,
+            data_vintages=vintages,
+        )
+        self._loaded_states[st] = loaded
+
+        # Merge into backwards-compatible unified DataFrames & lookup indexes
+        if len(self._loaded_states) == 1:
+            self.county_ind_df = ind_df
+            self.county_gdp_df = gdp_df
+            self.county_macro_df = macro_df
+            self.county_hh_df = hh_df
+            self.county_comm_df = comm_df
+        else:
+            self.county_ind_df = pd.concat([self.county_ind_df, ind_df], ignore_index=True)
+            self.county_gdp_df = pd.concat([self.county_gdp_df, gdp_df], ignore_index=True)
+            self.county_macro_df = (
+                pd.concat([self.county_macro_df, macro_df], ignore_index=True)
+                .drop_duplicates(subset=["fips"], keep="last")
+                .reset_index(drop=True)
+            )
+            self.county_hh_df = (
+                pd.concat([self.county_hh_df, hh_df], ignore_index=True)
+                .drop_duplicates(subset=["fips"], keep="last")
+                .reset_index(drop=True)
+            )
+            self.county_comm_df = pd.concat([self.county_comm_df, comm_df], ignore_index=True)
+
+        self._macro_by_fips = self.county_macro_df.set_index("fips")
+        self._hh_by_fips = self.county_hh_df.set_index("fips")
+        for k, grp in ind_df.groupby("fips", sort=False):
+            self._ind_by_fips[str(k)] = grp
+        for k, grp in gdp_df.groupby("fips", sort=False):
+            self._gdp_by_fips[str(k)] = grp
+
+        return loaded
+
+    def ensure_states_loaded(self, fips_list: Sequence[str]) -> list[str]:
+        """Ensure all states referenced by 5-digit FIPS codes are loaded; return state abbrs."""
+        state_abbrs: list[str] = []
+        for raw_f in fips_list:
+            cleaned = str(raw_f).strip().zfill(5)
+            st, _ = _normalize_state_key(cleaned[:2])
+            if st not in state_abbrs:
+                self.load_state(st)
+                state_abbrs.append(st)
+        return state_abbrs
+
+    def get_state_report_path(self, state_abbr: str) -> Path | None:
+        """Return path to ``county_unsuppress_report_{st}.json`` for a built state if present."""
+        st, _ = _normalize_state_key(state_abbr)
+        if st in self._loaded_states:
+            return self._loaded_states[st].report_path
+        paths, _ = self._resolve_state_artifacts(st)
+        p = paths.get("report")
+        return p if (p is not None and p.exists()) else None
+
+    def get_state_industry_path(self, state_abbr: str) -> Path | None:
+        """Return path to ``county_industry_{st}_*.parquet`` for a built state if present."""
+        st, _ = _normalize_state_key(state_abbr)
+        if st in self._loaded_states:
+            return self._loaded_states[st].ind_path
+        paths, _ = self._resolve_state_artifacts(st)
+        p = paths.get("industry")
+        return p if (p is not None and p.exists()) else None
+
+    def available_counties(self, state: str | None = None) -> pd.DataFrame:
+        """Return available county & statewide FIPS metadata across one or all built states."""
+        cols = ["fips", "state_abbr", "name", "gdp_2025_k", "personal_income_2025_k", "population_2025"]
+        if state is not None:
+            st, _ = _normalize_state_key(state)
+            target_states = [st]
+        else:
+            target_states = self.list_available_states()
+
+        frames: list[pd.DataFrame] = []
+        for st in target_states:
+            if st in self._loaded_states:
+                m_df = self._loaded_states[st].macro_df
+            else:
+                paths, _ = self._resolve_state_artifacts(st)
+                macro_path = paths.get("macro")
+                if macro_path is None or not macro_path.exists():
+                    continue
+                m_df = _read_parquet(macro_path)
+                m_df["fips"] = m_df["fips"].astype(str).str.zfill(5)
+            sub = m_df[["fips", "name", "gdp_2025_k", "personal_income_2025_k", "population_2025"]].copy()
+            sub.insert(1, "state_abbr", st)
+            frames.append(sub)
+
+        if not frames:
+            return pd.DataFrame(columns=cols)
+        return (
+            pd.concat(frames, ignore_index=True)
+            .drop_duplicates(subset=["fips"], keep="last")
+            .sort_values("fips")
+            .reset_index(drop=True)[cols]
+        )
 
     def _compute_regional_gross_demand(
         self,
@@ -773,21 +1091,69 @@ class Regionalizer:
         demand = interm + w_pce * self._nat_pce_usd + w_gdp * self._nat_fd_other_usd
         return np.maximum(demand, 0.0)
 
+    def _distance_matrix_for_counties(self, county_fips: Sequence[str]) -> np.ndarray:
+        """Compute inter-county distance matrix, gracefully handling BEA combined counties."""
+        geo_df = self.county_geo_df
+        geo_set = set(geo_df["fips"].astype(str))
+        missing = [f for f in county_fips if f not in geo_set]
+        if missing:
+            extra_rows: list[dict[str, Any]] = []
+            master_path = self._processed_dir / "us_counties_master_2025.parquet"
+            master_idx: pd.DataFrame | None = None
+            if master_path.exists():
+                m_df = _read_parquet(master_path)
+                m_df["fips"] = m_df["fips"].astype(str).str.zfill(5)
+                master_idx = m_df.drop_duplicates(subset=["fips"]).set_index("fips")
+            for f in missing:
+                if master_idx is not None and f in master_idx.index:
+                    row = master_idx.loc[f]
+                    extra_rows.append(
+                        {
+                            "fips": f,
+                            "state_abbr": STATE_FIPS_TO_ABBR.get(f[:2], "US"),
+                            "lat": float(row["lat"]),
+                            "lon": float(row["lon"]),
+                            "land_area_sqmi": max(1.0, float(row["land_area_sqmi"])),
+                        }
+                    )
+                else:
+                    st_geo = geo_df[geo_df["fips"].str.startswith(f[:2])]
+                    lat = float(st_geo["lat"].mean()) if not st_geo.empty else 39.0
+                    lon = float(st_geo["lon"].mean()) if not st_geo.empty else -98.0
+                    area = float(st_geo["land_area_sqmi"].median()) if not st_geo.empty else 500.0
+                    extra_rows.append(
+                        {
+                            "fips": f,
+                            "state_abbr": STATE_FIPS_TO_ABBR.get(f[:2], "US"),
+                            "lat": lat,
+                            "lon": lon,
+                            "land_area_sqmi": max(1.0, area),
+                        }
+                    )
+            geo_df = pd.concat([geo_df, pd.DataFrame(extra_rows)], ignore_index=True)
+        return compute_distance_matrix(geo_df, county_fips)
+
     def _get_state_precomputed(self, state_prefix: str = "37") -> _StatePrecomputed:
-        """Build and cache 100-county supply/demand matrices & Gazetteer distances for a state."""
-        cached = self._state_cache.get(state_prefix)
+        """Build and cache county supply/demand matrices & Gazetteer distances for one state."""
+        prefix = str(state_prefix).strip().zfill(2)
+        cached = self._state_cache.get(prefix)
         if cached is not None:
             return cached
 
-        state_macro = self.county_macro_df[
-            self.county_macro_df["fips"].str.startswith(state_prefix)
-            & (~self.county_macro_df["fips"].str.endswith("000"))
+        st_abbr = STATE_FIPS_TO_ABBR.get(prefix)
+        if st_abbr is None:
+            raise ValueError(f"Unknown state FIPS prefix {state_prefix!r}")
+        loaded = self.load_state(st_abbr)
+
+        state_macro = loaded.macro_df[
+            loaded.macro_df["fips"].str.startswith(prefix)
+            & (~loaded.macro_df["fips"].str.endswith("000"))
         ].sort_values("fips")
         if state_macro.empty:
-            raise ValueError(f"No county records found for state prefix {state_prefix!r}")
+            raise ValueError(f"No county records found for state prefix {prefix!r} ({st_abbr})")
 
-        county_fips = state_macro["fips"].tolist()
-        county_names = state_macro["name"].astype(str).tolist()
+        county_fips = list(dict.fromkeys(state_macro["fips"].tolist()))
+        county_names = [str(self._macro_by_fips.loc[f, "name"]) for f in county_fips]
         r = len(county_fips)
         n = len(self.nat.codes)
 
@@ -797,8 +1163,8 @@ class Regionalizer:
         li_mat = np.zeros((r, n), dtype=np.float64)
         va_mat = np.zeros((r, n), dtype=np.float64)
 
-        empty_ind = self.county_ind_df.iloc[0:0]
-        empty_gdp = self.county_gdp_df.iloc[0:0]
+        empty_ind = loaded.ind_df.iloc[0:0]
+        empty_gdp = loaded.gdp_df.iloc[0:0]
 
         for idx, fips in enumerate(county_fips):
             ind_df = self._ind_by_fips.get(fips, empty_ind)
@@ -823,20 +1189,13 @@ class Regionalizer:
                 pi_usd=float(m_row["personal_income_2025_k"]) * 1000.0,
             )
 
-        dist_km = compute_distance_matrix(self.county_geo_df, county_fips)
+        dist_km = self._distance_matrix_for_counties(county_fips)
         rous_supply = np.maximum(self._nat_x_usd - supply_mat.sum(axis=0), 0.0)
         rous_demand = np.maximum(self._nat_gross_demand_usd - demand_mat.sum(axis=0), 0.0)
 
-        geo_sub = self.county_geo_df[self.county_geo_df["fips"] == county_fips[0]]
-        state_abbr = (
-            str(geo_sub["state_abbr"].iloc[0])
-            if not geo_sub.empty
-            else STATE_FIPS_TO_ABBR.get(state_prefix, "US")
-        )
-
         pre = _StatePrecomputed(
-            state_prefix=state_prefix,
-            state_abbr=state_abbr,
+            state_prefix=prefix,
+            state_abbr=st_abbr,
             county_fips=county_fips,
             fips_to_pos={f: i for i, f in enumerate(county_fips)},
             county_names=county_names,
@@ -850,16 +1209,72 @@ class Regionalizer:
             rous_supply=rous_supply,
             rous_demand=rous_demand,
         )
-        self._state_cache[state_prefix] = pre
+        self._state_cache[prefix] = pre
         return pre
+
+    def _get_states_precomputed(self, state_prefixes: Sequence[str]) -> _StatePrecomputed:
+        """Return precomputed accounts for one state or a multi-state union of counties."""
+        sorted_prefixes = tuple(sorted({str(p).strip().zfill(2) for p in state_prefixes}))
+        if not sorted_prefixes:
+            raise ValueError("state_prefixes must not be empty.")
+        if len(sorted_prefixes) == 1:
+            return self._get_state_precomputed(sorted_prefixes[0])
+
+        cache_key = "+".join(sorted_prefixes)
+        cached = self._state_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        pres = [self._get_state_precomputed(p) for p in sorted_prefixes]
+        county_fips: list[str] = []
+        county_names: list[str] = []
+        for p_obj in pres:
+            county_fips.extend(p_obj.county_fips)
+            county_names.extend(p_obj.county_names)
+
+        supply_mat = np.vstack([p_obj.supply_matrix for p_obj in pres])
+        demand_mat = np.vstack([p_obj.demand_matrix for p_obj in pres])
+        emp_mat = np.vstack([p_obj.emp_matrix for p_obj in pres])
+        li_mat = np.vstack([p_obj.li_matrix for p_obj in pres])
+        va_mat = np.vstack([p_obj.va_matrix for p_obj in pres])
+        dist_km = self._distance_matrix_for_counties(county_fips)
+        rous_supply = np.maximum(self._nat_x_usd - supply_mat.sum(axis=0), 0.0)
+        rous_demand = np.maximum(self._nat_gross_demand_usd - demand_mat.sum(axis=0), 0.0)
+
+        combined = _StatePrecomputed(
+            state_prefix=cache_key,
+            state_abbr="/".join(p_obj.state_abbr for p_obj in pres),
+            county_fips=county_fips,
+            fips_to_pos={f: i for i, f in enumerate(county_fips)},
+            county_names=county_names,
+            dist_km=dist_km,
+            betas=self._betas,
+            supply_matrix=supply_mat,
+            demand_matrix=demand_mat,
+            emp_matrix=emp_mat,
+            li_matrix=li_mat,
+            va_matrix=va_mat,
+            rous_supply=rous_supply,
+            rous_demand=rous_demand,
+        )
+        self._state_cache[cache_key] = combined
+        return combined
 
     def _get_state_gravity(
         self,
         state_prefix: str,
         beta_scale: float = 1.0,
     ) -> tuple[_StatePrecomputed, np.ndarray, np.ndarray]:
-        """Return cached ``(state_precomputed, rpc_matrix, trade_flows)`` for a state."""
-        pre = self._get_state_precomputed(state_prefix)
+        """Return cached ``(state_precomputed, rpc_matrix, trade_flows)`` for one state."""
+        return self._get_states_gravity([state_prefix], beta_scale=beta_scale)
+
+    def _get_states_gravity(
+        self,
+        state_prefixes: Sequence[str],
+        beta_scale: float = 1.0,
+    ) -> tuple[_StatePrecomputed, np.ndarray, np.ndarray]:
+        """Return cached ``(precomputed, rpc_matrix, trade_flows)`` for 1+ states."""
+        pre = self._get_states_precomputed(state_prefixes)
         key = round(float(beta_scale), 5)
         cached = pre.gravity_cache.get(key)
         if cached is None:
@@ -878,42 +1293,66 @@ class Regionalizer:
         return pre, cached[0], cached[1]
 
     def _resolve_region(self, fips_list: Sequence[str]) -> tuple[list[str], list[str], str, str, bool]:
-        """Validate and expand requested FIPS list into constituent 5-digit county FIPS."""
+        """Validate and expand requested FIPS list across one or multiple built US states."""
         if not fips_list:
             raise ValueError("fips_list must contain at least one 5-digit FIPS code.")
-        cleaned = [str(f).strip().zfill(5) for f in fips_list]
-        state_prefixes = {f[:2] for f in cleaned}
-        if len(state_prefixes) != 1:
-            raise ValueError(f"All FIPS in a region must belong to the same state, got {cleaned}")
-        state_prefix = next(iter(state_prefixes))
-        pre = self._get_state_precomputed(state_prefix)
+        cleaned = list(dict.fromkeys(str(f).strip().zfill(5) for f in fips_list))
+
+        ordered_prefixes = list(dict.fromkeys(f[:2] for f in cleaned))
+        state_pres: dict[str, _StatePrecomputed] = {
+            prefix: self._get_state_precomputed(prefix) for prefix in ordered_prefixes
+        }
+        primary_state_abbr = state_pres[ordered_prefixes[0]].state_abbr
 
         is_statewide = len(cleaned) == 1 and cleaned[0].endswith("000")
         if is_statewide:
             state_fips = cleaned[0]
             if state_fips not in self._macro_by_fips.index:
                 raise KeyError(f"Unknown statewide FIPS code: {state_fips!r}")
-            constituent = list(pre.county_fips)
+            pre_single = state_pres[ordered_prefixes[0]]
+            constituent = list(pre_single.county_fips)
             region_name = str(self._macro_by_fips.loc[state_fips, "name"])
-            return cleaned, constituent, region_name, pre.state_abbr, True
+            return cleaned, constituent, region_name, primary_state_abbr, True
 
-        # Deduplicate while preserving order
-        constituent = list(dict.fromkeys(cleaned))
-        unknown = [f for f in constituent if f not in pre.fips_to_pos]
+        # Expand any statewide *000 entries and validate all county FIPS without duplicates
+        expanded: list[str] = []
+        unknown: list[str] = []
+        for f in cleaned:
+            pre_s = state_pres[f[:2]]
+            if f.endswith("000"):
+                if f not in self._macro_by_fips.index:
+                    unknown.append(f)
+                else:
+                    expanded.extend(pre_s.county_fips)
+            elif f not in pre_s.fips_to_pos:
+                unknown.append(f)
+            else:
+                expanded.append(f)
+
         if unknown:
             raise KeyError(f"Unknown county FIPS codes: {unknown}")
+
+        constituent = list(dict.fromkeys(expanded))
 
         if len(constituent) == 1:
             region_name = str(self._macro_by_fips.loc[constituent[0], "name"])
         else:
-            short_names = [
-                str(self._macro_by_fips.loc[f, "name"]).split(",")[0].strip()
-                for f in constituent[:4]
-            ]
+            if len(ordered_prefixes) == 1:
+                short_names = [
+                    str(self._macro_by_fips.loc[f, "name"]).split(",")[0].strip()
+                    for f in constituent[:4]
+                ]
+                state_tag = primary_state_abbr
+            else:
+                short_names = [
+                    str(self._macro_by_fips.loc[f, "name"]).strip()
+                    for f in constituent[:4]
+                ]
+                state_tag = "/".join(state_pres[p].state_abbr for p in ordered_prefixes)
             suffix = f" + {len(constituent) - 4} more" if len(constituent) > 4 else ""
-            region_name = f"{', '.join(short_names)}{suffix} ({len(constituent)} counties, {pre.state_abbr})"
+            region_name = f"{', '.join(short_names)}{suffix} ({len(constituent)} counties, {state_tag})"
 
-        return constituent, constituent, region_name, pre.state_abbr, False
+        return constituent, constituent, region_name, primary_state_abbr, False
 
     def _commuting_retention_for_region(
         self,
@@ -1094,8 +1533,8 @@ class Regionalizer:
         req_fips, constituent, region_name, state_abbr, is_statewide = self._resolve_region(
             fips_list
         )
-        state_prefix = constituent[0][:2]
-        pre = self._get_state_precomputed(state_prefix)
+        state_prefixes = list(dict.fromkeys(f[:2] for f in constituent))
+        pre = self._get_states_precomputed(state_prefixes)
         pos_idx = np.array([pre.fips_to_pos[f] for f in constituent], dtype=np.int64)
 
         # Aggregate macro accounts
@@ -1140,7 +1579,7 @@ class Regionalizer:
         # Compute RPC vector according to selected method
         if rpc_method == "gravity":
             if emp_perturbation is None:
-                _, _, flows = self._get_state_gravity(state_prefix, beta_scale=beta_scale)
+                _, _, flows = self._get_states_gravity(state_prefixes, beta_scale=beta_scale)
                 reg_flows = flows[np.ix_(pos_idx, pos_idx)]  # (k, k, 402)
                 intra_flows = reg_flows.sum(axis=(0, 1))
                 reg_dem_sum = pre.demand_matrix[pos_idx].sum(axis=0)
@@ -1326,8 +1765,10 @@ class Regionalizer:
             - ``beta_scale``: float
         """
         _, constituent, _, _, _ = self._resolve_region(fips_list)
-        state_prefix = constituent[0][:2]
-        pre, full_rpc, full_flows = self._get_state_gravity(state_prefix, beta_scale=beta_scale)
+        state_prefixes = list(dict.fromkeys(f[:2] for f in constituent))
+        pre, full_rpc, full_flows = self._get_states_gravity(
+            state_prefixes, beta_scale=beta_scale
+        )
 
         pos_idx = np.array([pre.fips_to_pos[f] for f in constituent], dtype=np.int64)
         r = pos_idx.size

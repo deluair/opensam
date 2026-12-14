@@ -32,6 +32,16 @@ from opensam.ai.scenarios import (
     list_scenario_presets,
     run_composite_scenario,
 )
+from opensam.engine.contribution import ContributionResult, run_industry_contribution
+from opensam.engine.dynamic import (
+    LIFECYCLE_PRESETS,
+    LifecycleRequest,
+    LifecycleResult,
+    get_lifecycle_preset,
+    list_lifecycle_presets,
+    run_lifecycle_scenario,
+)
+from opensam.engine.margins import MarginSplit, get_margin_split
 from opensam.engine.sam import solve_shock
 from opensam.schemas import (
     COUNTY_COMMUTING_PARQUET,
@@ -42,7 +52,10 @@ from opensam.schemas import (
     COUNTY_UNSUPPRESS_REPORT_JSON,
     NATIONAL_SECTORS_PARQUET,
     NATIONAL_SUMMARY_META_JSON,
+    PROCESSED_DIR,
     ROOT_DIR,
+    STATE_REGISTRY_JSON,
+    DemandChannel,
     RPCMethod,
     ShockRequest,
     ShockResult,
@@ -50,29 +63,76 @@ from opensam.schemas import (
 
 WEB_DIR = ROOT_DIR / "web"
 LLMS_TXT_PATH = ROOT_DIR / "llms.txt"
+US_MASTER_COUNTIES_PARQUET = PROCESSED_DIR / "us_counties_master_2025.parquet"
 
 REGION_PRESETS: list[dict[str, Any]] = [
     {
         "id": "triangle",
-        "name": "Research Triangle (Wake, Durham, Orange)",
+        "name": "Research Triangle, NC (Wake, Durham, Orange)",
+        "state_abbr": "NC",
         "fips": ["37183", "37063", "37135"],
         "description": "Core 3-county Research Triangle metro economy.",
     },
     {
+        "id": "knoxville",
+        "name": "Knoxville, TN (Knox)",
+        "state_abbr": "TN",
+        "fips": ["47093"],
+        "description": "Knox County, Tennessee research, energy, and university corridor.",
+    },
+    {
+        "id": "nashville",
+        "name": "Nashville, TN (Davidson)",
+        "state_abbr": "TN",
+        "fips": ["47037"],
+        "description": "Davidson County healthcare, music, corporate, and logistics hub.",
+    },
+    {
+        "id": "austin",
+        "name": "Austin, TX (Travis)",
+        "state_abbr": "TX",
+        "fips": ["48453"],
+        "description": "Travis County software, semiconductor, and innovation hub.",
+    },
+    {
+        "id": "silicon_valley",
+        "name": "Silicon Valley, CA (Santa Clara)",
+        "state_abbr": "CA",
+        "fips": ["06085"],
+        "description": "Santa Clara County semiconductor, AI, and venture-scale tech core.",
+    },
+    {
+        "id": "manhattan",
+        "name": "Manhattan, NY (New York County)",
+        "state_abbr": "NY",
+        "fips": ["36061"],
+        "description": "New York County global finance, media, and professional services core.",
+    },
+    {
+        "id": "dc",
+        "name": "Washington, DC",
+        "state_abbr": "DC",
+        "fips": ["11001"],
+        "description": "District of Columbia federal, legal, consulting, and policy economy.",
+    },
+    {
         "id": "charlotte",
-        "name": "Charlotte Core (Mecklenburg)",
+        "name": "Charlotte Core, NC (Mecklenburg)",
+        "state_abbr": "NC",
         "fips": ["37119"],
         "description": "Mecklenburg County banking, corporate & logistics hub.",
     },
     {
         "id": "triad",
-        "name": "Piedmont Triad (Guilford, Forsyth, Randolph)",
+        "name": "Piedmont Triad, NC (Guilford, Forsyth, Randolph)",
+        "state_abbr": "NC",
         "fips": ["37081", "37067", "37151"],
         "description": "Piedmont Triad manufacturing and clean-energy corridor.",
     },
     {
         "id": "nc",
-        "name": "NC Statewide",
+        "name": "North Carolina Statewide",
+        "state_abbr": "NC",
         "fips": ["37000"],
         "description": "Full North Carolina statewide economy (100 counties).",
     },
@@ -148,6 +208,66 @@ class NLShockResponse(BaseModel):
     result: dict[str, Any] | None = None
 
 
+class ContributionRequest(BaseModel):
+    """Payload for exact HEM / Modified-SAM Industry Contribution Analysis."""
+
+    fips: list[str] = Field(
+        ...,
+        min_length=1,
+        description="One or more 5-digit county FIPS codes (or state FIPS ending in 000).",
+    )
+    sector_codes: list[str] = Field(
+        ...,
+        min_length=1,
+        description="One or more BEA 402 detail industry codes to extract.",
+    )
+    rpc_method: RPCMethod = "gravity"
+    flq_delta: float = Field(default=0.25, gt=0.0, lt=1.0)
+    include_environment: bool = True
+    top_n: int = Field(default=15, ge=1, le=100)
+
+
+class LifecycleRunRequest(BaseModel):
+    """Payload for ``POST /api/v1/lifecycle`` supporting built-in presets or custom requests."""
+
+    preset_id: str | None = Field(
+        default=None,
+        description="Built-in lifecycle preset ID (e.g., 'ai_datacenter_10yr').",
+    )
+    request: LifecycleRequest | None = Field(
+        default=None,
+        description="Custom LifecycleRequest specification (mutually exclusive with preset_id).",
+    )
+    fips: list[str] | None = Field(
+        default=None,
+        description="Optional override for target 5-digit county/state FIPS code(s).",
+    )
+    rpc_method: RPCMethod | None = Field(
+        default=None,
+        description="Optional override for RPC methodology.",
+    )
+    discount_rate: float = Field(
+        default=0.035,
+        ge=0.0,
+        le=0.25,
+        description="Annual real social discount rate for NPV (OMB Circular A-4 default 3.5%).",
+    )
+    apply_crowding_out: bool = Field(
+        default=True,
+        description="Enable CGE-Lite labor-market crowding-out supply constraint trajectory.",
+    )
+    unemployment_rate: float = Field(
+        default=0.038,
+        ge=0.005,
+        le=0.35,
+        description="Regional unemployment rate for CGE-Lite crowding-out (default 3.8%).",
+    )
+    include_environment: bool | None = Field(
+        default=None,
+        description="Optional override to toggle EPA USEEIO v1.3.0 carbon trajectory.",
+    )
+
+
 # ---------------------------------------------------------------------------
 # Cached Read-Only Federal Data Accessors (DuckDB over Parquet + JSON)
 # ---------------------------------------------------------------------------
@@ -179,10 +299,83 @@ def _load_vintages() -> dict[str, str]:
 
 
 @lru_cache(maxsize=1)
-def _load_unsuppress_report() -> dict[str, Any]:
-    if not COUNTY_UNSUPPRESS_REPORT_JSON.exists():
+def _load_state_registry() -> dict[str, dict[str, Any]]:
+    """Load built state entries from ``state_registry.json`` (sorted by 2-letter USPS abbr)."""
+    states: dict[str, dict[str, Any]] = {}
+    if STATE_REGISTRY_JSON.exists():
+        raw = json.loads(STATE_REGISTRY_JSON.read_text(encoding="utf-8"))
+        for key, entry in (raw.get("states") or {}).items():
+            abbr = str(entry.get("state_abbr") or key).strip().upper()
+            states[abbr] = dict(entry)
+            states[abbr]["state_abbr"] = abbr
+    if not states and COUNTY_MACRO_PARQUET.exists():
+        states["NC"] = {
+            "state_abbr": "NC",
+            "state_fips": "37",
+            "state_name": "North Carolina",
+            "artifacts": {
+                "industry": str(COUNTY_INDUSTRY_PARQUET.relative_to(ROOT_DIR)),
+                "macro": str(COUNTY_MACRO_PARQUET.relative_to(ROOT_DIR)),
+                "commuting": str(COUNTY_COMMUTING_PARQUET.relative_to(ROOT_DIR)),
+                "households": str(COUNTY_HOUSEHOLDS_PARQUET.relative_to(ROOT_DIR)),
+                "report": str(COUNTY_UNSUPPRESS_REPORT_JSON.relative_to(ROOT_DIR)),
+            },
+        }
+    return dict(sorted(states.items()))
+
+
+def _state_artifact_path(state_abbr: str, key: str) -> Path | None:
+    """Resolve an artifact path (macro, industry, commuting, households, report) for a state."""
+    reg = _load_state_registry()
+    entry = reg.get(state_abbr.upper())
+    if entry:
+        rel = (entry.get("artifacts") or {}).get(key)
+        if rel:
+            cand = ROOT_DIR / rel
+            if cand.exists():
+                return cand
+    st_low = state_abbr.lower()
+    fallback_globs = {
+        "macro": f"county_macro_{st_low}_*.parquet",
+        "industry": f"county_industry_{st_low}_*.parquet",
+        "commuting": f"county_commuting_{st_low}_*.parquet",
+        "households": f"county_households_{st_low}_*.parquet",
+        "report": f"county_unsuppress_report_{st_low}.json",
+    }
+    pat = fallback_globs.get(key)
+    if pat:
+        matches = sorted(PROCESSED_DIR.glob(pat))
+        if matches:
+            return matches[-1]
+    return None
+
+
+def _state_abbr_for_fips(fips: str) -> str | None:
+    prefix = str(fips).strip().zfill(5)[:2]
+    for abbr, entry in _load_state_registry().items():
+        if str(entry.get("state_fips", "")).zfill(2) == prefix:
+            return abbr
+    return None
+
+
+@lru_cache(maxsize=1)
+def _load_us_master_county_count() -> int:
+    target = US_MASTER_COUNTIES_PARQUET if US_MASTER_COUNTIES_PARQUET.exists() else COUNTY_GEO_PARQUET
+    if not target.exists():
+        return 0
+    con = duckdb.connect()
+    try:
+        return int(con.execute(f"SELECT COUNT(*) FROM read_parquet('{_sql_path(target)}')").fetchone()[0])
+    finally:
+        con.close()
+
+
+@lru_cache(maxsize=16)
+def _load_unsuppress_report(state_abbr: str = "NC") -> dict[str, Any]:
+    path = _state_artifact_path(state_abbr, "report")
+    if path is None or not path.exists():
         return {}
-    return json.loads(COUNTY_UNSUPPRESS_REPORT_JSON.read_text(encoding="utf-8"))
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 @lru_cache(maxsize=1)
@@ -264,56 +457,109 @@ def _load_counties_catalog() -> list[dict[str, Any]]:
         "lodes_jobs_retention_rate",
         "lodes_total_workplace_jobs",
     ]
+    registry = _load_state_registry()
+    geo_path = _sql_path(COUNTY_GEO_PARQUET)
+
     con = duckdb.connect()
     try:
-        rows = con.execute(
-            f"SELECT {', '.join(cols)} FROM read_parquet('{_sql_path(COUNTY_MACRO_PARQUET)}') "
-            "ORDER BY CASE WHEN fips = '37000' THEN 0 ELSE 1 END, gdp_2025_k DESC"
+        # Load county centroids + state-average centroids for statewide (*000) rows
+        geo_rows = con.execute(
+            f"SELECT fips, state_abbr, lat, lon FROM read_parquet('{geo_path}')"
         ).fetchall()
+        geo_by_fips: dict[str, tuple[str, float, float]] = {}
+        state_coords: dict[str, list[tuple[float, float]]] = {}
+        for g_fips, g_st, g_lat, g_lon in geo_rows:
+            if g_lat is None or g_lon is None:
+                continue
+            gf = str(g_fips).zfill(5)
+            gst = str(g_st).upper()
+            lat_f, lon_f = float(g_lat), float(g_lon)
+            geo_by_fips[gf] = (gst, lat_f, lon_f)
+            state_coords.setdefault(gst, []).append((lat_f, lon_f))
+
+        state_centroids: dict[str, tuple[float, float]] = {
+            st: (
+                round(sum(pt[0] for pt in pts) / len(pts), 6),
+                round(sum(pt[1] for pt in pts) / len(pts), 6),
+            )
+            for st, pts in state_coords.items()
+            if pts
+        }
+
+        counties: list[dict[str, Any]] = []
+        seen_fips: set[str] = set()
+        for st_abbr in sorted(registry.keys()):
+            macro_path = _state_artifact_path(st_abbr, "macro")
+            if macro_path is None or not macro_path.exists():
+                continue
+            rows = con.execute(
+                f"SELECT {', '.join(cols)} FROM read_parquet('{_sql_path(macro_path)}')"
+            ).fetchall()
+            for row in rows:
+                rec = dict(zip(cols, row, strict=True))
+                fips = str(rec["fips"]).zfill(5)
+                if fips in seen_fips:
+                    continue
+                seen_fips.add(fips)
+
+                if fips in geo_by_fips:
+                    _, lat_val, lon_val = geo_by_fips[fips]
+                else:
+                    lat_val, lon_val = state_centroids.get(st_abbr, (39.8283, -98.5795))
+
+                gdp_k = float(rec["gdp_2025_k"])
+                pi_k = float(rec["personal_income_2025_k"])
+                earn_k = float(rec["earnings_place_of_work_2025_k"])
+                counties.append(
+                    {
+                        "fips": fips,
+                        "state_abbr": st_abbr,
+                        "name": str(rec["name"]),
+                        "year": int(rec["year"]),
+                        "lat": round(lat_val, 6),
+                        "lon": round(lon_val, 6),
+                        "gdp_2025_k": gdp_k,
+                        "gdp_2025_m": round(gdp_k / 1000.0, 3),
+                        "gdp_2025_usd": round(gdp_k * 1000.0, 2),
+                        "personal_income_2025_k": pi_k,
+                        "personal_income_2025_m": round(pi_k / 1000.0, 3),
+                        "personal_income_2025_usd": round(pi_k * 1000.0, 2),
+                        "earnings_place_of_work_2025_k": earn_k,
+                        "earnings_place_of_work_2025_usd": round(earn_k * 1000.0, 2),
+                        "social_insurance_2025_usd": round(
+                            float(rec["social_insurance_2025_k"]) * 1000.0, 2
+                        ),
+                        "residence_adj_2025_usd": round(
+                            float(rec["residence_adj_2025_k"]) * 1000.0, 2
+                        ),
+                        "net_earnings_residence_2025_usd": round(
+                            float(rec["net_earnings_residence_2025_k"]) * 1000.0, 2
+                        ),
+                        "wages_salaries_2025_usd": round(
+                            float(rec["wages_salaries_2025_k"]) * 1000.0, 2
+                        ),
+                        "supplements_2025_usd": round(
+                            float(rec["supplements_2025_k"]) * 1000.0, 2
+                        ),
+                        "proprietors_income_2025_usd": round(
+                            float(rec["proprietors_income_2025_k"]) * 1000.0, 2
+                        ),
+                        "population_2025": float(rec["population_2025"]),
+                        "total_emp_2022": float(rec["total_emp_2022"]),
+                        "wage_salary_emp_2022": float(rec["wage_salary_emp_2022"]),
+                        "proprietors_emp_2022": float(rec["proprietors_emp_2022"]),
+                        "gov_emp_2022": float(rec["gov_emp_2022"]),
+                        "proprietor_emp_multiplier": float(rec["proprietor_emp_multiplier"]),
+                        "effective_social_ins_rate": float(rec["effective_social_ins_rate"]),
+                        "lodes_commute_retention_rate": float(rec["lodes_commute_retention_rate"]),
+                        "lodes_jobs_retention_rate": float(rec["lodes_jobs_retention_rate"]),
+                        "lodes_total_workplace_jobs": int(rec["lodes_total_workplace_jobs"]),
+                    }
+                )
     finally:
         con.close()
 
-    counties: list[dict[str, Any]] = []
-    for row in rows:
-        rec = dict(zip(cols, row, strict=True))
-        gdp_k = float(rec["gdp_2025_k"])
-        pi_k = float(rec["personal_income_2025_k"])
-        earn_k = float(rec["earnings_place_of_work_2025_k"])
-        counties.append(
-            {
-                "fips": str(rec["fips"]).zfill(5),
-                "name": str(rec["name"]),
-                "year": int(rec["year"]),
-                "gdp_2025_k": gdp_k,
-                "gdp_2025_m": round(gdp_k / 1000.0, 3),
-                "gdp_2025_usd": round(gdp_k * 1000.0, 2),
-                "personal_income_2025_k": pi_k,
-                "personal_income_2025_m": round(pi_k / 1000.0, 3),
-                "personal_income_2025_usd": round(pi_k * 1000.0, 2),
-                "earnings_place_of_work_2025_k": earn_k,
-                "earnings_place_of_work_2025_usd": round(earn_k * 1000.0, 2),
-                "social_insurance_2025_usd": round(float(rec["social_insurance_2025_k"]) * 1000.0, 2),
-                "residence_adj_2025_usd": round(float(rec["residence_adj_2025_k"]) * 1000.0, 2),
-                "net_earnings_residence_2025_usd": round(
-                    float(rec["net_earnings_residence_2025_k"]) * 1000.0, 2
-                ),
-                "wages_salaries_2025_usd": round(float(rec["wages_salaries_2025_k"]) * 1000.0, 2),
-                "supplements_2025_usd": round(float(rec["supplements_2025_k"]) * 1000.0, 2),
-                "proprietors_income_2025_usd": round(
-                    float(rec["proprietors_income_2025_k"]) * 1000.0, 2
-                ),
-                "population_2025": float(rec["population_2025"]),
-                "total_emp_2022": float(rec["total_emp_2022"]),
-                "wage_salary_emp_2022": float(rec["wage_salary_emp_2022"]),
-                "proprietors_emp_2022": float(rec["proprietors_emp_2022"]),
-                "gov_emp_2022": float(rec["gov_emp_2022"]),
-                "proprietor_emp_multiplier": float(rec["proprietor_emp_multiplier"]),
-                "effective_social_ins_rate": float(rec["effective_social_ins_rate"]),
-                "lodes_commute_retention_rate": float(rec["lodes_commute_retention_rate"]),
-                "lodes_jobs_retention_rate": float(rec["lodes_jobs_retention_rate"]),
-                "lodes_total_workplace_jobs": int(rec["lodes_total_workplace_jobs"]),
-            }
-        )
+    counties.sort(key=lambda c: (0 if c["fips"].endswith("000") else 1, -c["gdp_2025_k"]))
     return counties
 
 
@@ -324,13 +570,18 @@ def _build_county_audit(fips_raw: str) -> dict[str, Any]:
     if macro is None:
         raise HTTPException(status_code=404, detail=f"County or state FIPS '{fips}' not found.")
 
+    state_abbr = str(macro.get("state_abbr") or _state_abbr_for_fips(fips) or "NC").upper()
     is_statewide = fips.endswith("000")
     state_prefix = fips[:2]
+
+    comm_file = _state_artifact_path(state_abbr, "commuting") or COUNTY_COMMUTING_PARQUET
+    hh_file = _state_artifact_path(state_abbr, "households") or COUNTY_HOUSEHOLDS_PARQUET
+    ind_file = _state_artifact_path(state_abbr, "industry") or COUNTY_INDUSTRY_PARQUET
 
     con = duckdb.connect()
     try:
         # 1. Top LODES8 commuting partners (home counties of people working in fips)
-        comm_path = _sql_path(COUNTY_COMMUTING_PARQUET)
+        comm_path = _sql_path(comm_file)
         geo_path = _sql_path(COUNTY_GEO_PARQUET)
         if is_statewide:
             total_comm_jobs = con.execute(
@@ -396,7 +647,7 @@ def _build_county_audit(fips_raw: str) -> dict[str, Any]:
             )
 
         # 2. 9-Bracket ACS5 2024 household income distribution
-        hh_path = _sql_path(COUNTY_HOUSEHOLDS_PARQUET)
+        hh_path = _sql_path(hh_file)
         hh_keys = [k for k, _ in HH_BRACKET_SPEC]
         if is_statewide:
             sum_exprs = ", ".join(f"SUM({k})" for k in hh_keys)
@@ -451,8 +702,8 @@ def _build_county_audit(fips_raw: str) -> dict[str, Any]:
                     }
                 )
 
-        # 3. Industry reconciliation counts from county_industry_nc_2025.parquet
-        ind_path = _sql_path(COUNTY_INDUSTRY_PARQUET)
+        # 3. Industry reconciliation counts from state's county_industry_{st}_2025.parquet
+        ind_path = _sql_path(ind_file)
         if is_statewide:
             ind_row = con.execute(
                 f"""
@@ -484,8 +735,8 @@ def _build_county_audit(fips_raw: str) -> dict[str, Any]:
     finally:
         con.close()
 
-    # 4. LP Unsuppression diagnostics from county_unsuppress_report_nc.json (plus fallback for CBP-LP counties)
-    report = _load_unsuppress_report()
+    # 4. LP Unsuppression diagnostics from county_unsuppress_report_{st}.json
+    report = _load_unsuppress_report(state_abbr)
     unsuppression: dict[str, Any] | None = None
     spotlight = report.get("spotlight", {})
     all_qcew = report.get("all_qcew_counties", {})
@@ -525,8 +776,13 @@ def _build_county_audit(fips_raw: str) -> dict[str, Any]:
             ),
         }
 
+    vintages = dict(_load_vintages())
+    for k, v in report.get("data_vintages", {}).items():
+        vintages[str(k)] = str(v)
+
     return {
         "fips": fips,
+        "state_abbr": state_abbr,
         "name": macro["name"],
         "year": macro["year"],
         "macro": macro,
@@ -536,7 +792,7 @@ def _build_county_audit(fips_raw: str) -> dict[str, Any]:
         "top_commuting_partners": top_commuting_partners,
         "households": households,
         "household_brackets": household_brackets,
-        "data_vintages": _load_vintages(),
+        "data_vintages": vintages,
     }
 
 
@@ -607,20 +863,53 @@ def create_app() -> FastAPI:
     def get_health() -> dict[str, Any]:
         sectors = _load_sectors_catalog()
         counties = _load_counties_catalog()
+        built_states = sorted(_load_state_registry().keys())
         n_counties = sum(1 for c in counties if not c["fips"].endswith("000"))
         return {
             "status": "ok",
             "version": __version__,
             "n_sectors": len(sectors),
+            "n_states": len(built_states),
+            "built_states": built_states,
             "n_counties": n_counties,
+            "us_master_counties": _load_us_master_county_count(),
             "vintages": _load_vintages(),
         }
 
     @application.get("/api/v1/regions", tags=["Catalog"])
-    def get_regions() -> dict[str, Any]:
+    def get_regions(
+        state: Annotated[
+            str | None,
+            Query(
+                description=(
+                    "Optional 2-letter built state filter (CA, DC, NC, NY, TN, TX) or 'ALL' "
+                    "(default returns all built states)."
+                ),
+            ),
+        ] = None,
+    ) -> dict[str, Any]:
+        built_states = sorted(_load_state_registry().keys())
         counties = _load_counties_catalog()
+        presets = REGION_PRESETS
+
+        if state is not None and state.strip():
+            st_norm = state.strip().upper()
+            if st_norm != "ALL":
+                if st_norm not in built_states:
+                    raise HTTPException(
+                        status_code=404,
+                        detail=(
+                            f"State '{st_norm}' is not built. "
+                            f"Available built states: {', '.join(built_states)}"
+                        ),
+                    )
+                counties = [c for c in counties if c["state_abbr"] == st_norm]
+                presets = [p for p in REGION_PRESETS if p.get("state_abbr") == st_norm]
+
         return {
-            "presets": REGION_PRESETS,
+            "built_states": built_states,
+            "n_states": len(built_states),
+            "presets": presets,
             "counties": counties,
         }
 
@@ -657,7 +946,104 @@ def create_app() -> FastAPI:
     def post_shock(request: ShockRequest) -> ShockResult:
         try:
             return solve_shock(request)
-        except (KeyError, ValueError) as exc:
+        except (KeyError, ValueError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @application.post(
+        "/api/v1/contribution",
+        response_model=ContributionResult,
+        tags=["Engine"],
+    )
+    def post_contribution(body: ContributionRequest) -> ContributionResult:
+        try:
+            fips_list = [str(f).strip().zfill(5) for f in body.fips]
+            sector_list = [str(s).strip() for s in body.sector_codes]
+            return run_industry_contribution(
+                fips=fips_list,
+                sector_codes=sector_list,
+                rpc_method=body.rpc_method,
+                flq_delta=body.flq_delta,
+                include_environment=body.include_environment,
+                top_n=body.top_n,
+            )
+        except (KeyError, ValueError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @application.get("/api/v1/lifecycle/presets", tags=["Lifecycle"])
+    def get_lifecycle_presets() -> dict[str, Any]:
+        presets = list_lifecycle_presets()
+        return {
+            "count": len(presets),
+            "presets": presets,
+        }
+
+    @application.post(
+        "/api/v1/lifecycle",
+        response_model=LifecycleResult,
+        tags=["Lifecycle"],
+    )
+    def post_lifecycle(body: LifecycleRunRequest) -> LifecycleResult:
+        if body.preset_id and body.request is not None:
+            raise HTTPException(
+                status_code=400,
+                detail="Provide either 'preset_id' or 'request', not both.",
+            )
+        if not body.preset_id and body.request is None:
+            available = ", ".join(sorted(LIFECYCLE_PRESETS))
+            raise HTTPException(
+                status_code=400,
+                detail=f"Provide 'preset_id' (one of: {available}) or a custom 'request'.",
+            )
+
+        if body.preset_id:
+            if body.preset_id not in LIFECYCLE_PRESETS:
+                available = ", ".join(sorted(LIFECYCLE_PRESETS))
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Unknown lifecycle preset '{body.preset_id}'. Available: {available}",
+                )
+            spec = get_lifecycle_preset(body.preset_id)
+        else:
+            assert body.request is not None
+            spec = body.request.model_copy(deep=True)
+
+        if body.fips:
+            spec.fips = [str(f).strip().zfill(5) for f in body.fips]
+        if body.rpc_method is not None:
+            spec.rpc_method = body.rpc_method
+        if "discount_rate" in body.model_fields_set:
+            spec.discount_rate = float(body.discount_rate)
+        if "apply_crowding_out" in body.model_fields_set:
+            spec.include_supply_constraint = bool(body.apply_crowding_out)
+        if "unemployment_rate" in body.model_fields_set:
+            spec.crowding_out_config = spec.crowding_out_config.model_copy(
+                update={"unemployment_rate": float(body.unemployment_rate)}
+            )
+        if body.include_environment is not None:
+            spec.include_environment = bool(body.include_environment)
+
+        try:
+            return run_lifecycle_scenario(spec)
+        except (KeyError, ValueError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @application.get(
+        "/api/v1/margins/{sector_code}",
+        response_model=MarginSplit,
+        tags=["Engine"],
+    )
+    def get_margins(
+        sector_code: str,
+        demand_channel: Annotated[
+            DemandChannel,
+            Query(description="BEA final-demand channel: auto, pce, or equipment."),
+        ] = "auto",
+    ) -> MarginSplit:
+        try:
+            return get_margin_split(sector_code.strip(), demand_channel=demand_channel)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @application.get("/api/v1/audit/{fips}", tags=["Audit"])

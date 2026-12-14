@@ -7,7 +7,7 @@ processed artifacts and solver inputs/outputs stay strictly aligned.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -30,10 +30,13 @@ COUNTY_COMMUTING_PARQUET = PROCESSED_DIR / "county_commuting_nc_2024.parquet"
 COUNTY_HOUSEHOLDS_PARQUET = PROCESSED_DIR / "county_households_nc_2024.parquet"
 COUNTY_GEO_PARQUET = PROCESSED_DIR / "us_counties_geo_2024.parquet"
 COUNTY_UNSUPPRESS_REPORT_JSON = PROCESSED_DIR / "county_unsuppress_report_nc.json"
+STATE_REGISTRY_JSON = PROCESSED_DIR / "state_registry.json"
 EPA_GHG_RAW_CSV = RAW_DIR / "epa" / "epa_ghg_factors.csv"
 
 RPCMethod = Literal["gravity", "flq", "aflq", "slq"]
 ShockType = Literal["output", "employment", "labor_income"]
+PriceBasis = Literal["producer", "purchaser"]
+DemandChannel = Literal["auto", "pce", "equipment"]
 
 
 class SectorInfo(BaseModel):
@@ -156,6 +159,10 @@ class ShockRequest(BaseModel):
     mc_draws: int = Field(80, ge=20, le=500)
     include_paths: bool = True
     include_environment: bool = True
+    price_basis: PriceBasis = "producer"
+    demand_channel: DemandChannel = "auto"
+    apply_crowding_out: bool = False
+    unemployment_rate: float = Field(0.038, gt=0.0, lt=0.5)
 
 
 class CountySpillover(BaseModel):
@@ -198,3 +205,6 @@ class ShockResult(BaseModel):
     top_sectors: list[SectorImpact]
     mrio_spillovers: list[CountySpillover] = Field(default_factory=list)
     data_vintages: dict[str, str] = Field(default_factory=dict)
+    price_basis: PriceBasis = "producer"
+    margin_applied: dict[str, Any] | None = None
+    supply_constrained: dict[str, Any] | None = None

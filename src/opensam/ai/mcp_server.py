@@ -5,9 +5,10 @@ Zero external MCP dependencies — runs directly via::
     python -m opensam.ai.mcp_server
 
 Compatible out of the box with Claude Code, Antigravity (agy), Cursor, Codex,
-and OpenAI Agents SDK. Exposes 7 machine-typed tools and 2 MCP resources
-grounded in OpenSAM's verified federal datasets (BEA 2017/2025 I-O, BLS QCEW
-2025, Census CBP/LODES8/ACS, US EPA USEEIO v1.3.0).
+and OpenAI Agents SDK. Exposes 10 machine-typed tools and 2 MCP resources
+grounded in OpenSAM's verified federal datasets across all built US states
+(CA, DC, NC, NY, TN, TX — BEA 2017/2025 I-O, BLS QCEW 2025, Census
+CBP/LODES8/ACS, US EPA USEEIO v1.3.0).
 
 Also exports ``handle_jsonrpc_message(msg)`` as a deterministic pure function
 for direct in-process unit testing without blocking stdin pipes.
@@ -25,6 +26,7 @@ from typing import Any
 import duckdb
 from pydantic import ValidationError
 
+from opensam import __version__
 from opensam.ai.nl_parser import parse_nl_scenario, search_sectors
 from opensam.ai.scenarios import (
     SCENARIO_PRESETS,
@@ -34,12 +36,22 @@ from opensam.ai.scenarios import (
     list_scenario_presets,
     run_composite_scenario,
 )
+from opensam.engine.contribution import run_industry_contribution
+from opensam.engine.dynamic import (
+    LIFECYCLE_PRESETS,
+    LifecycleRequest,
+    get_lifecycle_preset,
+    run_lifecycle_scenario,
+)
+from opensam.engine.margins import get_margin_split
 from opensam.schemas import (
     COUNTY_INDUSTRY_PARQUET,
     COUNTY_MACRO_PARQUET,
     COUNTY_UNSUPPRESS_REPORT_JSON,
     NATIONAL_SUMMARY_META_JSON,
     PROCESSED_DIR,
+    ROOT_DIR,
+    STATE_REGISTRY_JSON,
     RPCMethod,
     ShockRequest,
 )
@@ -47,14 +59,16 @@ from opensam.schemas import (
 MCP_PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO: dict[str, str] = {
     "name": "opensam",
-    "version": "0.1.0",
+    "version": __version__,
 }
 SERVER_INSTRUCTIONS = (
     "OpenSAM is a clean-room US regional Input-Output & Social Accounting Matrix (SAM) "
     "engine built on public federal accounts (BEA 402-sector I-O RAS-updated to 2025, "
-    "BLS QCEW 2025, Census CBP/LODES8/ACS, US EPA USEEIO v1.3.0). Never guess multipliers, "
-    "BEA sector codes, or county FIPS codes: call search_bea_sectors, list_regions, or "
-    "parse_natural_language_shock first, then run_economic_impact or run_composite_scenario."
+    "BLS QCEW 2025, Census CBP/LODES8/ACS, US EPA USEEIO v1.3.0) across multiple built "
+    "states (CA, DC, NC, NY, TN, TX). Never guess multipliers, BEA sector codes, or county "
+    "FIPS codes: call search_bea_sectors, list_regions, or parse_natural_language_shock "
+    "first, then run_economic_impact, run_composite_scenario, run_industry_contribution, "
+    "run_lifecycle_scenario, or get_bea_margin_split."
 )
 
 logger = logging.getLogger("opensam.mcp")
@@ -101,7 +115,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "state": {
                     "type": "string",
-                    "description": "Optional 2-letter state abbreviation filter (e.g., 'NC').",
+                    "description": "Optional 2-letter state abbreviation filter (e.g., 'CA', 'DC', 'NC', 'NY', 'TN', 'TX').",
                 },
                 "query": {
                     "type": "string",
@@ -116,7 +130,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 200,
+                    "maximum": 600,
                     "default": 25,
                     "description": "Maximum number of regions to return.",
                 },
@@ -200,6 +214,33 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "type": "boolean",
                     "default": True,
                     "description": "Include US EPA USEEIO v1.3.0 direct & upstream CO2e emissions.",
+                },
+                "price_basis": {
+                    "type": "string",
+                    "enum": ["producer", "purchaser"],
+                    "default": "producer",
+                    "description": (
+                        "'producer' (factory/service-gate, default) or 'purchaser' "
+                        "(retail/delivered spending auto-unmargined via BEA 2017 tables)."
+                    ),
+                },
+                "demand_channel": {
+                    "type": "string",
+                    "enum": ["auto", "pce", "equipment"],
+                    "default": "auto",
+                    "description": "BEA margin channel when price_basis is 'purchaser'.",
+                },
+                "apply_crowding_out": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Apply CGE-Lite labor-market crowding-out supply constraints (Bartik 2012).",
+                },
+                "unemployment_rate": {
+                    "type": "number",
+                    "exclusiveMinimum": 0.0,
+                    "exclusiveMaximum": 0.5,
+                    "default": 0.038,
+                    "description": "Regional unemployment rate for CGE-Lite crowding-out (default 0.038).",
                 },
             },
             "required": ["fips", "sector_code", "amount"],
@@ -345,17 +386,150 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "description": (
             "Return full BEA 2025 regional account reconciliation (CAGDP2, CAINC5N, CAEMP25N), "
             "BLS QCEW/CBP EFSY linear-programming unsuppression diagnostics, and Census LEHD "
-            "LODES8 2024 commuting retention metrics for a county or state FIPS."
+            "LODES8 2024 commuting retention metrics for any county or state FIPS across all "
+            "built states (CA, DC, NC, NY, TN, TX)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "fips": {
                     "type": "string",
-                    "description": "5-digit county or state FIPS code (e.g., '37183', '37063', '37000').",
+                    "description": "5-digit county or state FIPS code (e.g., '37183', '47093', '48453', '06085', '36061', '11001').",
                 },
             },
             "required": ["fips"],
+        },
+    },
+    {
+        "name": "run_industry_contribution",
+        "description": (
+            "Run exact Hypothetical Extraction Method (HEM) / Modified-SAM Industry Contribution "
+            "Analysis for one or more BEA 402 sectors with guaranteed zero own-sector or "
+            "within-cluster double-counting, regional GDP/employment footprint shares, naive "
+            "overcounting diagnostics, and Miller-Lahr backward/forward linkages."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "fips": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "description": "One or more 5-digit county or state FIPS codes.",
+                },
+                "sector_codes": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "description": "One or more verified BEA 402 detail sector codes to extract.",
+                },
+                "rpc_method": {
+                    "type": "string",
+                    "enum": ["gravity", "flq", "aflq", "slq"],
+                    "default": "gravity",
+                    "description": "Regional Purchase Coefficient (RPC) estimation method.",
+                },
+                "flq_delta": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "exclusiveMaximum": 1,
+                    "default": 0.25,
+                    "description": "Flegg FLQ convexity parameter delta.",
+                },
+                "include_environment": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Include US EPA USEEIO v1.3.0 carbon satellite impact.",
+                },
+                "top_n": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50,
+                    "default": 15,
+                    "description": "Maximum supported non-target regional sectors to return.",
+                },
+            },
+            "required": ["fips", "sector_codes"],
+        },
+    },
+    {
+        "name": "run_lifecycle_scenario",
+        "description": (
+            "Simulate a multi-year CapEx -> OpEx capital project lifecycle with temporary vs "
+            "permanent job accounting, real social NPV discounting (OMB Circular A-4), EPA "
+            "USEEIO v1.3.0 carbon trajectory, and optional CGE-Lite supply-constrained crowding-out."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "preset_id": {
+                    "type": "string",
+                    "enum": sorted(LIFECYCLE_PRESETS.keys()),
+                    "description": "Built-in verified lifecycle preset ID (e.g., 'ai_datacenter_10yr').",
+                },
+                "request": {
+                    "type": "object",
+                    "description": "Custom LifecycleRequest object (provide either preset_id or request).",
+                },
+                "fips": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional override for target 5-digit county/state FIPS code(s).",
+                },
+                "rpc_method": {
+                    "type": "string",
+                    "enum": ["gravity", "flq", "aflq", "slq"],
+                    "description": "Optional override for RPC methodology.",
+                },
+                "discount_rate": {
+                    "type": "number",
+                    "minimum": 0.0,
+                    "maximum": 0.25,
+                    "default": 0.035,
+                    "description": "Annual real social discount rate for NPV (default 0.035).",
+                },
+                "apply_crowding_out": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Enable CGE-Lite supply-constrained crowding-out trajectory.",
+                },
+                "unemployment_rate": {
+                    "type": "number",
+                    "minimum": 0.005,
+                    "maximum": 0.35,
+                    "default": 0.038,
+                    "description": "Regional unemployment rate for CGE-Lite crowding-out.",
+                },
+                "include_environment": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Include EPA USEEIO carbon trajectory.",
+                },
+            },
+        },
+    },
+    {
+        "name": "get_bea_margin_split",
+        "description": (
+            "Return the exact BEA 2017 Benchmark Purchaser-to-Producer price margin split "
+            "(producer, wholesale, retail, and rail/truck/water/air/pipeline freight shares "
+            "plus matched BEA wholesale/retail sector codes) for any BEA 402 industry."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sector_code": {
+                    "type": "string",
+                    "description": "Verified BEA 402 detail industry code (e.g., '325412', '336111', '541511').",
+                },
+                "demand_channel": {
+                    "type": "string",
+                    "enum": ["auto", "pce", "equipment"],
+                    "default": "auto",
+                    "description": "BEA final-demand channel: 'auto', 'pce', or 'equipment'.",
+                },
+            },
+            "required": ["sector_code"],
         },
     },
 ]
@@ -402,26 +576,118 @@ def _resolve_solver(solver_fn: SolverFn | None = None) -> tuple[SolverFn, str]:
     return fn, ref or "opensam.engine"
 
 
-def _macro_parquet_files(state: str | None = None) -> list[Path]:
+def _load_state_registry() -> dict[str, dict[str, Any]]:
+    states: dict[str, dict[str, Any]] = {}
+    if STATE_REGISTRY_JSON.exists():
+        try:
+            raw = json.loads(STATE_REGISTRY_JSON.read_text(encoding="utf-8"))
+            for key, entry in (raw.get("states") or {}).items():
+                abbr = str(entry.get("state_abbr") or key).strip().upper()
+                states[abbr] = dict(entry)
+                states[abbr]["state_abbr"] = abbr
+        except (OSError, json.JSONDecodeError):
+            pass
+    return dict(sorted(states.items()))
+
+
+def _state_artifact_for_entry(abbr: str, entry: dict[str, Any] | None, key: str) -> Path | None:
+    if entry:
+        rel = (entry.get("artifacts") or {}).get(key)
+        if rel:
+            cand = ROOT_DIR / rel
+            if cand.exists():
+                return cand
+    st_low = abbr.lower()
+    patterns = {
+        "macro": f"county_macro_{st_low}_*.parquet",
+        "industry": f"county_industry_{st_low}_*.parquet",
+        "report": f"county_unsuppress_report_{st_low}.json",
+    }
+    pat = patterns.get(key)
+    if pat:
+        matches = sorted(PROCESSED_DIR.glob(pat))
+        if matches:
+            return matches[-1]
+    return None
+
+
+def _macro_parquet_entries(state: str | None = None) -> list[tuple[str, Path]]:
+    reg = _load_state_registry()
     if state:
-        st = state.strip().lower()
-        cand = PROCESSED_DIR / f"county_macro_{st}_2025.parquet"
-        return [cand] if cand.exists() else []
-    files = sorted(PROCESSED_DIR.glob("county_macro_*_2025.parquet"))
-    if not files and COUNTY_MACRO_PARQUET.exists():
-        files = [COUNTY_MACRO_PARQUET]
-    return files
+        st = state.strip().upper()
+        if st != "ALL":
+            entry = reg.get(st)
+            path = _state_artifact_for_entry(st, entry, "macro")
+            return [(st, path)] if path is not None and path.exists() else []
+
+    entries: list[tuple[str, Path]] = []
+    seen: set[str] = set()
+    for st, entry in reg.items():
+        path = _state_artifact_for_entry(st, entry, "macro")
+        if path is not None and path.exists():
+            entries.append((st, path))
+            seen.add(st)
+
+    for path in sorted(PROCESSED_DIR.glob("county_macro_*_2025.parquet")):
+        parts = path.stem.split("_")
+        if len(parts) >= 4:
+            st = parts[2].upper()
+            if st not in seen:
+                entries.append((st, path))
+                seen.add(st)
+
+    if not entries and COUNTY_MACRO_PARQUET.exists():
+        entries.append(("NC", COUNTY_MACRO_PARQUET))
+    return sorted(entries, key=lambda item: item[0])
+
+
+def _resolve_state_files_for_fips(fips: str) -> tuple[str, Path, Path | None, Path | None]:
+    prefix = fips[:2]
+    reg = _load_state_registry()
+    for abbr, entry in reg.items():
+        if str(entry.get("state_fips", "")).zfill(2) == prefix:
+            macro_p = _state_artifact_for_entry(abbr, entry, "macro")
+            ind_p = _state_artifact_for_entry(abbr, entry, "industry")
+            rep_p = _state_artifact_for_entry(abbr, entry, "report")
+            if macro_p is not None and macro_p.exists():
+                return abbr, macro_p, ind_p, rep_p
+
+    # Fallback scan across all available county_macro_* parquets
+    con = duckdb.connect()
+    try:
+        for abbr, macro_p in _macro_parquet_entries():
+            escaped = str(macro_p).replace("'", "''")
+            hit = con.execute(
+                f"SELECT 1 FROM read_parquet('{escaped}') WHERE fips = ? LIMIT 1",
+                [fips],
+            ).fetchone()
+            if hit is not None:
+                ind_p = _state_artifact_for_entry(abbr, reg.get(abbr), "industry")
+                rep_p = _state_artifact_for_entry(abbr, reg.get(abbr), "report")
+                return abbr, macro_p, ind_p, rep_p
+    finally:
+        con.close()
+
+    if COUNTY_MACRO_PARQUET.exists():
+        return "NC", COUNTY_MACRO_PARQUET, COUNTY_INDUSTRY_PARQUET, COUNTY_UNSUPPRESS_REPORT_JSON
+    raise KeyError(f"FIPS '{fips}' not found in any built state dataset.")
 
 
 def _tool_list_regions(args: dict[str, Any]) -> dict[str, Any]:
     state = args.get("state")
     query = str(args.get("query") or "").strip().lower()
     sort_by = str(args.get("sort_by") or "gdp")
-    limit = max(1, min(int(args.get("limit", 25)), 200))
+    limit = max(1, min(int(args.get("limit", 25)), 600))
 
-    files = _macro_parquet_files(state)
-    if not files:
-        return {"count": 0, "regions": [], "note": f"No built macro parquet found for state={state!r}."}
+    entries = _macro_parquet_entries(state)
+    built_states = [st for st, _ in _macro_parquet_entries()]
+    if not entries:
+        return {
+            "count": 0,
+            "built_states": built_states,
+            "regions": [],
+            "note": f"No built macro parquet found for state={state!r}. Built states: {built_states}.",
+        }
 
     con = duckdb.connect()
     try:
@@ -439,7 +705,7 @@ def _tool_list_regions(args: dict[str, Any]) -> dict[str, Any]:
             "lodes_total_workplace_jobs",
         ]
         cols_sql = ", ".join(cols)
-        for path in files:
+        for st_abbr, path in entries:
             escaped = str(path).replace("'", "''")
             for tup in con.execute(f"SELECT {cols_sql} FROM read_parquet('{escaped}')").fetchall():
                 rec = dict(zip(cols, tup, strict=True))
@@ -450,6 +716,7 @@ def _tool_list_regions(args: dict[str, Any]) -> dict[str, Any]:
                 rows.append(
                     {
                         "fips": fips,
+                        "state_abbr": st_abbr,
                         "name": name,
                         "year": int(rec["year"]),
                         "gdp_2025_usd": round(float(rec["gdp_2025_k"]) * 1000.0, 2),
@@ -482,6 +749,7 @@ def _tool_list_regions(args: dict[str, Any]) -> dict[str, Any]:
         rows.sort(key=lambda r: r["gdp_2025_usd"], reverse=True)
 
     return {
+        "built_states": built_states,
         "total_matched": len(rows),
         "returned": min(len(rows), limit),
         "sort_by": sort_by,
@@ -494,9 +762,11 @@ def _tool_get_county_audit(args: dict[str, Any]) -> dict[str, Any]:
     if not fips or len(fips) != 5 or not fips.isdigit():
         raise ValueError(f"Invalid 5-digit FIPS code: {args.get('fips')!r}")
 
+    state_abbr, macro_path, ind_path, report_path = _resolve_state_files_for_fips(fips)
+
     con = duckdb.connect()
     try:
-        escaped_macro = str(COUNTY_MACRO_PARQUET).replace("'", "''")
+        escaped_macro = str(macro_path).replace("'", "''")
         macro_cols = [
             "fips",
             "name",
@@ -526,13 +796,13 @@ def _tool_get_county_audit(args: dict[str, Any]) -> dict[str, Any]:
             [fips],
         ).fetchone()
         if row is None:
-            raise KeyError(f"FIPS '{fips}' not found in {COUNTY_MACRO_PARQUET.name}.")
+            raise KeyError(f"FIPS '{fips}' not found in {macro_path.name}.")
         macro = dict(zip(macro_cols, row, strict=True))
 
-        # Live industry unsuppression & reconciliation counts from county_industry_nc_2025.parquet
+        # Live industry unsuppression & reconciliation counts from state's county_industry parquet
         ind_summary: dict[str, Any] = {}
-        if COUNTY_INDUSTRY_PARQUET.exists():
-            escaped_ind = str(COUNTY_INDUSTRY_PARQUET).replace("'", "''")
+        if ind_path is not None and ind_path.exists():
+            escaped_ind = str(ind_path).replace("'", "''")
             if fips.endswith("000"):
                 ind_row = con.execute(
                     f"""
@@ -581,8 +851,8 @@ def _tool_get_county_audit(args: dict[str, Any]) -> dict[str, Any]:
     report_diagnostics: dict[str, Any] | None = None
     data_vintages: dict[str, str] = {}
     state_summary: dict[str, Any] = {}
-    if COUNTY_UNSUPPRESS_REPORT_JSON.exists():
-        report = json.loads(COUNTY_UNSUPPRESS_REPORT_JSON.read_text(encoding="utf-8"))
+    if report_path is not None and report_path.exists():
+        report = json.loads(report_path.read_text(encoding="utf-8"))
         data_vintages = dict(report.get("data_vintages", {}))
         state_summary = dict(report.get("summary", {}))
         if fips in report.get("spotlight", {}):
@@ -592,6 +862,7 @@ def _tool_get_county_audit(args: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "fips": fips,
+        "state_abbr": state_abbr,
         "name": str(macro["name"]),
         "year": int(macro["year"]),
         "bea_2025_accounts": {
@@ -748,6 +1019,76 @@ def _tool_compare_rpc_methods(
     }
 
 
+def _tool_run_industry_contribution(args: dict[str, Any]) -> dict[str, Any]:
+    raw_fips = args.get("fips")
+    raw_sectors = args.get("sector_codes")
+    if not isinstance(raw_fips, list) or not raw_fips:
+        raise ValueError("'fips' must be a non-empty list of 5-digit FIPS codes.")
+    if not isinstance(raw_sectors, list) or not raw_sectors:
+        raise ValueError("'sector_codes' must be a non-empty list of BEA 402 sector codes.")
+
+    fips_list = [str(f).strip().zfill(5) for f in raw_fips]
+    sector_list = [str(s).strip() for s in raw_sectors]
+    rpc_method = str(args.get("rpc_method", "gravity")).strip().lower()
+    flq_delta = float(args.get("flq_delta", 0.25))
+    include_environment = bool(args.get("include_environment", True))
+    top_n = max(1, min(int(args.get("top_n", 15)), 50))
+
+    res = run_industry_contribution(
+        fips=fips_list,
+        sector_codes=sector_list,
+        rpc_method=rpc_method,  # type: ignore[arg-type]
+        flq_delta=flq_delta,
+        include_environment=include_environment,
+        top_n=top_n,
+    )
+    return res.model_dump()
+
+
+def _tool_run_lifecycle_scenario(args: dict[str, Any]) -> dict[str, Any]:
+    preset_id = args.get("preset_id")
+    raw_req = args.get("request")
+
+    if preset_id and raw_req:
+        raise ValueError("Provide either 'preset_id' or 'request', not both.")
+    if not preset_id and not raw_req:
+        raise ValueError(
+            f"Provide 'preset_id' (one of {sorted(LIFECYCLE_PRESETS)}) or a custom 'request'."
+        )
+
+    if preset_id:
+        spec = get_lifecycle_preset(str(preset_id))
+    else:
+        spec = LifecycleRequest.model_validate(raw_req)
+
+    if args.get("fips"):
+        spec.fips = [str(f).strip().zfill(5) for f in args["fips"]]
+    if args.get("rpc_method"):
+        spec.rpc_method = str(args["rpc_method"]).strip().lower()  # type: ignore[assignment]
+    if "discount_rate" in args and args["discount_rate"] is not None:
+        spec.discount_rate = float(args["discount_rate"])
+    if "apply_crowding_out" in args and args["apply_crowding_out"] is not None:
+        spec.include_supply_constraint = bool(args["apply_crowding_out"])
+    if "unemployment_rate" in args and args["unemployment_rate"] is not None:
+        spec.crowding_out_config = spec.crowding_out_config.model_copy(
+            update={"unemployment_rate": float(args["unemployment_rate"])}
+        )
+    if "include_environment" in args and args["include_environment"] is not None:
+        spec.include_environment = bool(args["include_environment"])
+
+    res = run_lifecycle_scenario(spec)
+    return res.model_dump()
+
+
+def _tool_get_bea_margin_split(args: dict[str, Any]) -> dict[str, Any]:
+    sector_code = str(args.get("sector_code", "")).strip()
+    if not sector_code:
+        raise ValueError("'sector_code' must be a non-empty BEA 402 industry code.")
+    demand_channel = str(args.get("demand_channel", "auto")).strip().lower()
+    split = get_margin_split(sector_code, demand_channel=demand_channel)  # type: ignore[arg-type]
+    return split.model_dump()
+
+
 def _read_resource_vintages() -> dict[str, Any]:
     nat_meta: dict[str, Any] = {}
     if NATIONAL_SUMMARY_META_JSON.exists():
@@ -770,12 +1111,24 @@ def _read_resource_vintages() -> dict[str, Any]:
             "summary": raw_c.get("summary", {}),
         }
 
+    reg = _load_state_registry()
+    built_states_summary = {
+        st: {
+            "state_name": entry.get("state_name"),
+            "state_fips": entry.get("state_fips"),
+            "n_counties": entry.get("n_counties"),
+            "year": entry.get("year"),
+        }
+        for st, entry in reg.items()
+    }
+
     return {
         "engine": "OpenSAM",
         "version": SERVER_INFO["version"],
         "retrieved_at_utc": datetime.now(UTC).isoformat(),
         "national_io": nat_meta,
         "regional_county": county_meta,
+        "built_states": built_states_summary,
         "environment": {
             "source": "US EPA Supply Chain GHG Emission Factors v1.3.0 (NAICS-2017 -> BEA 402, GDP-deflated to 2025 USD)",
             "artifact": "data/processed/epa_ghg_bea402.parquet",
@@ -829,6 +1182,12 @@ def _dispatch_tool(
         return _tool_compare_rpc_methods(arguments, solver_fn=solver_fn)
     if name == "get_county_audit":
         return _tool_get_county_audit(arguments)
+    if name == "run_industry_contribution":
+        return _tool_run_industry_contribution(arguments)
+    if name == "run_lifecycle_scenario":
+        return _tool_run_lifecycle_scenario(arguments)
+    if name == "get_bea_margin_split":
+        return _tool_get_bea_margin_split(arguments)
     raise LookupError(f"Unknown tool: {name!r}")
 
 

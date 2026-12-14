@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>OpenSAM — Clean-Room US Regional Input-Output &amp; SAM Studio</title>
+  <title>OpenSAM v0.2.0 — AI-Age Regional Input-Output &amp; SAM Studio</title>
   <meta name="description" content="Clean-room open-source US regional Input-Output and Social Accounting Matrix (SAM) economic impact engine built on public federal accounts (BEA, BLS, Census, EPA)." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230F5C6E'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='Georgia,serif' font-size='18' fill='%23FAF8F3'%3ES%3C/text%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -21,13 +21,13 @@
         <div class="brand-block">
           <div class="brand-title-row">
             <a href="#" class="wordmark" aria-label="OpenSAM Home">OpenSAM</a>
-            <span class="version-pill mono" id="healthVersionPill">v0.1.0</span>
+            <span class="version-pill mono" id="healthVersionPill">v0.2.0</span>
             <span class="status-pill" id="healthStatusPill" title="API Engine Status">
               <span class="status-dot" aria-hidden="true"></span>
               <span id="healthStatusText">Connecting…</span>
             </span>
           </div>
-          <p class="tagline">Clean-Room Open-Source US Regional Input-Output &amp; SAM Engine</p>
+          <p class="tagline">AI-Age Clean-Room US Regional Input-Output &amp; 9-Bracket SAM Research Studio</p>
         </div>
 
         <div class="vintage-strip" id="vintageStrip" aria-label="Federal data vintages">
@@ -35,48 +35,150 @@
           <span class="vintage-pill">BLS QCEW 2025</span>
           <span class="vintage-pill">LODES8 2024</span>
           <span class="vintage-pill">EPA GHG v1.3</span>
+          <span class="vintage-pill">6 States · 570 Counties</span>
         </div>
       </div>
 
-      <div class="preset-bar" aria-label="Showcase economic impact scenarios">
-        <span class="preset-bar-label">Quick Scenarios</span>
-        <div class="preset-buttons" id="headerPresets">
-          <button type="button" class="preset-chip is-active" data-scenario="triangle-biotech">
-            Research Triangle Biotech $100M
+      <!-- Top AI Natural-Language Command Bar -->
+      <div class="nl-command-bar" aria-label="Natural language economic shock parser">
+        <div class="nl-command-inner">
+          <div class="nl-bar-header">
+            <span class="nl-kicker">AI Natural-Language Command Bar</span>
+            <span class="nl-zero-hallucination-badge mono">0% LLM Math Hallucination · Deterministic BEA 402 SAM</span>
+          </div>
+
+          <form id="nlCommandForm" class="nl-form" novalidate>
+            <label for="nlPromptInput" class="sr-only">Describe an economic shock in plain English</label>
+            <input
+              type="text"
+              id="nlPromptInput"
+              class="text-input nl-input"
+              placeholder='Ask in plain English — e.g. "$250M software hub in Austin TX with tight labor" or "Lay off 300 office workers in Charlotte"'
+              autocomplete="off"
+            />
+            <button type="submit" id="nlAnalyzeBtn" class="btn-primary nl-submit-btn">
+              <span class="btn-spinner" id="nlSpinner" hidden aria-hidden="true"></span>
+              <span id="nlAnalyzeLabel">Analyze</span>
+            </button>
+          </form>
+
+          <div class="nl-chips-row" id="nlPromptChips" aria-label="Example plain-English prompts">
+            <span class="nl-chips-label">Try:</span>
+            <button type="button" class="nl-example-chip" data-nl-prompt="$250M software hub in Austin TX with tight labor">
+              $250M software hub in Austin TX with tight labor
+            </button>
+            <button type="button" class="nl-example-chip" data-nl-prompt="Lay off 300 office workers in Charlotte">
+              Lay off 300 office workers in Charlotte
+            </button>
+            <button type="button" class="nl-example-chip" data-nl-prompt="$100M retail purchase of pharmaceuticals in Wake County">
+              $100M retail purchase of pharmaceuticals in Wake County
+            </button>
+          </div>
+
+          <!-- Deterministic Parse Verification Bar -->
+          <div class="nl-verify-bar" id="nlVerifyBar" role="status" aria-live="polite" hidden>
+            <div class="nl-verify-head">
+              <div class="nl-verify-title-row">
+                <span class="nl-verify-badge mono" id="nlVerifyStatusBadge">VERIFIED PARSE</span>
+                <span class="nl-verify-prompt" id="nlVerifyPromptText"></span>
+              </div>
+              <button type="button" class="nl-verify-dismiss" id="nlVerifyDismissBtn" aria-label="Dismiss parse verification">&times;</button>
+            </div>
+            <div class="nl-verify-grid" id="nlVerifyGrid"></div>
+            <div class="nl-verify-warnings" id="nlVerifyWarnings" hidden></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 4 Clean Editorial Studio Mode Tabs -->
+      <nav class="studio-tabs-bar" aria-label="OpenSAM analysis modes">
+        <div class="studio-tabs-inner" id="studioModeTabs" role="tablist">
+          <button type="button" class="studio-tab is-active" role="tab" aria-selected="true" aria-controls="tabPanelSingle" id="tabBtnSingle" data-studio-tab="single">
+            <span class="tab-num mono">01</span>
+            <span>Single-Sector Impact</span>
           </button>
-          <button type="button" class="preset-chip" data-scenario="wake-software">
-            Wake Software +500 Jobs
+          <button type="button" class="studio-tab" role="tab" aria-selected="false" aria-controls="tabPanelScenarios" id="tabBtnScenarios" data-studio-tab="scenarios">
+            <span class="tab-num mono">02</span>
+            <span>AI-Era Signed Scenarios</span>
           </button>
-          <button type="button" class="preset-chip" data-scenario="durham-hospital">
-            Durham Hospital Expansion
+          <button type="button" class="studio-tab" role="tab" aria-selected="false" aria-controls="tabPanelLifecycle" id="tabBtnLifecycle" data-studio-tab="lifecycle">
+            <span class="tab-num mono">03</span>
+            <span>10-Year Lifecycle (NPV)</span>
           </button>
-          <button type="button" class="preset-chip" data-scenario="nc-manufacturing">
-            NC Statewide Manufacturing
+          <button type="button" class="studio-tab" role="tab" aria-selected="false" aria-controls="tabPanelContribution" id="tabBtnContribution" data-studio-tab="contribution">
+            <span class="tab-num mono">04</span>
+            <span>Industry Contribution (HEM)</span>
           </button>
+        </div>
+      </nav>
+
+      <!-- 6-State Showcase Quick Scenarios (Single-Sector mode) -->
+      <div class="preset-bar" id="singlePresetBar" aria-label="6-State showcase economic impact scenarios">
+        <div class="preset-bar-inner">
+          <span class="preset-bar-label">6-State Showcase</span>
+          <div class="preset-buttons" id="headerPresets">
+            <button type="button" class="preset-chip is-active" data-scenario="triangle-biotech">
+              Research Triangle Biotech
+            </button>
+            <button type="button" class="preset-chip" data-scenario="austin-software">
+              Austin TX Software
+            </button>
+            <button type="button" class="preset-chip" data-scenario="silicon-valley-ai">
+              Silicon Valley AI
+            </button>
+            <button type="button" class="preset-chip" data-scenario="knoxville-mfg">
+              Knoxville TN Mfg
+            </button>
+            <button type="button" class="preset-chip" data-scenario="manhattan-finance">
+              Manhattan NY Finance
+            </button>
+            <button type="button" class="preset-chip" data-scenario="washington-dc">
+              Washington DC
+            </button>
+          </div>
         </div>
       </div>
     </header>
 
-    <!-- Main Two-Column Studio Workspace -->
-    <div class="workspace">
+    <!-- ========================================================================
+         TAB 1: SINGLE-SECTOR IMPACT STUDIO
+         ======================================================================== -->
+    <div id="tabPanelSingle" class="workspace" role="tabpanel" aria-labelledby="tabBtnSingle">
       <!-- Left Sticky Control Rail -->
       <aside class="control-rail" aria-label="Economic impact model configuration">
         <form id="shockForm" class="control-panel" novalidate>
           <div class="panel-header">
             <h2 class="panel-title">Model Specification</h2>
-            <span class="panel-meta mono" id="catalogMeta">402 sectors · 100 NC counties</span>
+            <span class="panel-meta mono" id="catalogMeta">402 sectors · 6 states · 570 counties</span>
           </div>
 
-          <!-- 1. Study Region -->
+          <!-- 1. Study Region (6-State Filter + 9 Multi-State Presets) -->
           <section class="control-group">
             <div class="control-label-row">
               <label for="countySearchInput" class="control-label">1. Study Region</label>
-              <span class="control-hint" id="selectedRegionCount">3 selected</span>
+              <span class="control-hint" id="selectedRegionCount">3 counties</span>
+            </div>
+
+            <!-- State Filter Pills -->
+            <div class="state-filter-pills" id="stateFilterPills" role="group" aria-label="Filter counties by state">
+              <button type="button" class="state-pill is-active" data-state-filter="ALL">All 6 States</button>
+              <button type="button" class="state-pill" data-state-filter="NC">NC</button>
+              <button type="button" class="state-pill" data-state-filter="TN">TN</button>
+              <button type="button" class="state-pill" data-state-filter="TX">TX</button>
+              <button type="button" class="state-pill" data-state-filter="CA">CA</button>
+              <button type="button" class="state-pill" data-state-filter="NY">NY</button>
+              <button type="button" class="state-pill" data-state-filter="DC">DC</button>
             </div>
 
             <div class="region-presets" id="regionPresetPills" role="group" aria-label="Region presets">
               <button type="button" class="mini-pill" data-region-preset="triangle">Research Triangle</button>
-              <button type="button" class="mini-pill" data-region-preset="charlotte">Charlotte Core</button>
+              <button type="button" class="mini-pill" data-region-preset="austin">Austin TX</button>
+              <button type="button" class="mini-pill" data-region-preset="silicon_valley">Silicon Valley</button>
+              <button type="button" class="mini-pill" data-region-preset="knoxville">Knoxville TN</button>
+              <button type="button" class="mini-pill" data-region-preset="nashville">Nashville TN</button>
+              <button type="button" class="mini-pill" data-region-preset="manhattan">Manhattan NY</button>
+              <button type="button" class="mini-pill" data-region-preset="dc">Washington DC</button>
+              <button type="button" class="mini-pill" data-region-preset="charlotte">Charlotte NC</button>
               <button type="button" class="mini-pill" data-region-preset="nc">NC Statewide</button>
             </div>
 
@@ -87,7 +189,7 @@
                 type="text"
                 id="countySearchInput"
                 class="text-input"
-                placeholder="Add NC county or FIPS (e.g., Wake, 37183)…"
+                placeholder="Add county or FIPS across 6 states (e.g., Travis, 48453)…"
                 autocomplete="off"
                 aria-expanded="false"
                 aria-controls="countyDropdown"
@@ -130,7 +232,7 @@
             </div>
           </section>
 
-          <!-- 3. Direct Shock Specification -->
+          <!-- 3. Direct Shock Specification + BEA Price Basis -->
           <section class="control-group">
             <label class="control-label">3. Direct Economic Shock</label>
             <div class="segmented-control segmented-3" role="radiogroup" aria-label="Shock Type" id="shockTypeControl">
@@ -159,6 +261,36 @@
             </div>
 
             <div class="quick-amounts" id="quickAmountChips" aria-label="Quick amount presets"></div>
+
+            <!-- Price Basis Toggle (Producer vs Purchaser BEA Margining) -->
+            <div class="price-basis-box" id="priceBasisWrap">
+              <div class="control-label-row">
+                <span class="mini-label">Valuation / Price Basis</span>
+                <span class="control-hint mono" id="priceBasisHint">Factory / Service Gate</span>
+              </div>
+              <div class="segmented-control segmented-2" role="radiogroup" aria-label="Price Basis" id="priceBasisControl">
+                <button type="button" class="seg-btn is-active" data-price-basis="producer" role="radio" aria-checked="true">
+                  Producer Price
+                </button>
+                <button type="button" class="seg-btn" data-price-basis="purchaser" role="radio" aria-checked="false">
+                  Purchaser (BEA Margining)
+                </button>
+              </div>
+
+              <div class="margin-controls" id="marginControlsWrap" hidden>
+                <div class="control-label-row">
+                  <span class="mini-label">Demand Channel</span>
+                  <div class="channel-pills" id="demandChannelControl" role="group" aria-label="BEA margin demand channel">
+                    <button type="button" class="mini-pill is-active" data-demand-channel="auto">Auto</button>
+                    <button type="button" class="mini-pill" data-demand-channel="pce">PCE</button>
+                    <button type="button" class="mini-pill" data-demand-channel="equipment">CapEx</button>
+                  </div>
+                </div>
+                <div class="margin-split-badge" id="marginSplitPreview">
+                  Loading BEA margin split…
+                </div>
+              </div>
+            </div>
           </section>
 
           <!-- 4. Regionalization & Methodological Controls -->
@@ -196,10 +328,36 @@
             </div>
           </section>
 
-          <!-- 5. Advanced Econometric Modules -->
+          <!-- 5. Advanced Econometric Modules (CGE-Lite, MRIO, Monte Carlo) -->
           <section class="control-group">
             <label class="control-label">5. Coupled Extensions</label>
 
+            <!-- CGE-Lite Labor Crowding-Out -->
+            <div class="toggle-card">
+              <label class="switch-row" for="crowdingOutToggle">
+                <span class="switch-copy">
+                  <span class="switch-title">Supply-Constrained CGE-Lite</span>
+                  <span class="switch-sub">Labor crowding-out &amp; wage pressure bounds (Bartik 2012)</span>
+                </span>
+                <input type="checkbox" id="crowdingOutToggle" class="switch-input" />
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+
+              <div class="cge-options" id="cgeOptionsWrap" hidden>
+                <div class="control-label-row">
+                  <label for="unemploymentRateInput" class="mini-label">Local Unemployment Rate</label>
+                  <span class="mono mini-value" id="unemploymentRateValue">3.8%</span>
+                </div>
+                <input type="range" id="unemploymentRateInput" min="2.0" max="9.0" step="0.1" value="3.8" class="range-input" />
+                <div class="range-scale-labels mono">
+                  <span>2.0% Tight</span>
+                  <span>5.0% Balanced</span>
+                  <span>9.0% Slack</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- MRIO -->
             <div class="toggle-card">
               <label class="switch-row" for="mrioToggle">
                 <span class="switch-copy">
@@ -231,6 +389,7 @@
               </div>
             </div>
 
+            <!-- Monte Carlo Uncertainty -->
             <div class="toggle-card">
               <label class="switch-row" for="uncertaintyToggle">
                 <span class="switch-copy">
@@ -267,6 +426,9 @@
                 Export Markdown
               </button>
             </div>
+            <button type="button" id="openCodeModalBtn" class="btn-secondary btn-code-trigger" data-open-code-modal="single">
+              Copy Python / CLI / MCP
+            </button>
           </div>
 
           <div class="form-alert" id="formAlert" role="alert" hidden></div>
@@ -308,6 +470,9 @@
             </div>
           </div>
         </section>
+
+        <!-- Optional BEA Margining Banner -->
+        <div class="margin-applied-banner" id="marginAppliedBanner" hidden></div>
 
         <!-- 01 · Executive KPI Row (6 Cards) -->
         <section class="section-block" aria-labelledby="sec01Title">
@@ -354,6 +519,22 @@
               <div class="kpi-sub" id="kpiTotalFiscalSub">Federal · State · Local</div>
             </article>
           </div>
+        </section>
+
+        <!-- CGE-Lite Supply-Constrained Crowding-Out Comparison Card -->
+        <section class="section-block card cge-card" id="crowdingOutCard" hidden aria-labelledby="cgeCardTitle">
+          <div class="card-head-row">
+            <div>
+              <div class="eyebrow">CGE-Lite Labor Market Constraint (Bartik 2012)</div>
+              <h2 class="card-title" id="cgeCardTitle">Unconstrained Linear SAM vs. Supply-Constrained CGE-Lite</h2>
+            </div>
+            <div class="cge-badges-row">
+              <span class="regime-badge mono" id="cgeRegimeBadge">Tight Labor Market</span>
+              <span class="wage-pressure-badge mono" id="cgeWagePressureBadge">+0.0 bps Wage Pressure</span>
+            </div>
+          </div>
+          <div class="cge-compare-grid" id="cgeCompareGrid"></div>
+          <p class="satellite-footnote" id="cgeNotes"></p>
         </section>
 
         <!-- 02 · Impact Decomposition Table + Stacked Chart -->
@@ -486,14 +667,14 @@
           </div>
         </section>
 
-        <!-- 04 · Multi-Regional Spillover (MRIO) & Commuting Panel -->
+        <!-- 04 · Multi-Regional Spillover (MRIO), Geo Map & Commuting Panel -->
         <section class="section-block card" id="mrioSection" aria-labelledby="sec04Title">
           <div class="card-head-row">
             <div class="section-head no-margin">
               <span class="section-num mono">04</span>
               <div>
-                <h2 class="section-title" id="sec04Title">Multi-Regional Spillovers (MRIO) &amp; Commuting Retention</h2>
-                <p class="section-desc">Coupled inter-county trade flows and Census LEHD LODES8 2024 commuter wage leakages.</p>
+                <h2 class="section-title" id="sec04Title">Multi-Regional Spillovers (MRIO), Geo Map &amp; Commuting Retention</h2>
+                <p class="section-desc">Coupled inter-county trade flows, Census LEHD LODES8 2024 commuter wage leakages, and US spatial footprint.</p>
               </div>
             </div>
             <button type="button" class="btn-secondary btn-sm" id="quickEnableMrioBtn" hidden>
@@ -520,6 +701,18 @@
             <div class="mrio-summary-note" id="mrioStatusNote">
               Enable <strong>Multi-Regional Spillovers (MRIO)</strong> in the control rail to track how inter-county supply chains and daily commuters transmit output into neighboring economies.
             </div>
+          </div>
+
+          <!-- Interactive Plotly US Geo Spillover Map -->
+          <div class="geo-map-wrap" id="mrioGeoMapWrap" hidden>
+            <div class="geo-map-header">
+              <span class="mini-label">US Spatial Footprint — Origin &amp; MRIO Spillover Counties</span>
+              <span class="legend-inline">
+                <span class="leg-item"><i class="swatch swatch-direct"></i>Origin Study Region</span>
+                <span class="leg-item"><i class="swatch swatch-commute"></i>MRIO Spillover Target</span>
+              </span>
+            </div>
+            <div id="mrioGeoMap" class="plot-box plot-box-geo" aria-label="Interactive US county spillover geo map"></div>
           </div>
 
           <div id="mrioActiveContent" hidden>
@@ -645,10 +838,8 @@
             <div class="audit-error" id="auditErrorState" hidden></div>
 
             <div id="auditContent">
-              <!-- BEA Macro Control Totals -->
               <div class="audit-kpi-strip" id="auditMacroStrip"></div>
 
-              <!-- 2-col Audit Details: LP Unsuppression + LODES8 Partners -->
               <div class="audit-two-col">
                 <div class="audit-subpanel">
                   <h3 class="subpanel-title">HiGHS LP Unsuppression Diagnostics</h3>
@@ -661,7 +852,6 @@
                 </div>
               </div>
 
-              <!-- ACS 9-Bracket Household Income Distribution -->
               <div class="audit-subpanel audit-hh-panel">
                 <div class="card-head-row">
                   <div>
@@ -674,7 +864,6 @@
               </div>
             </div>
 
-            <!-- Provenance Vintages Table -->
             <div class="provenance-footer" id="provenanceFooter">
               <h3 class="subpanel-title">Verified Run Data Vintages</h3>
               <dl class="vintage-dl" id="runVintagesList"></dl>
@@ -684,12 +873,458 @@
       </main>
     </div>
 
+    <!-- ========================================================================
+         TAB 2: AI-ERA & SIGNED COMPOSITE SCENARIOS
+         ======================================================================== -->
+    <div id="tabPanelScenarios" class="mode-workspace" role="tabpanel" aria-labelledby="tabBtnScenarios" hidden>
+      <section class="card mode-config-card">
+        <div class="card-head-row">
+          <div>
+            <div class="eyebrow">Signed Multi-Sector Superposition</div>
+            <h1 class="section-title">AI-Era &amp; Policy Composite Scenarios</h1>
+            <p class="section-desc">Combine positive expansion legs and negative displacement counterfactuals inside one deterministic 9-bracket regional SAM solve.</p>
+          </div>
+          <div class="mode-action-group">
+            <label for="scenarioRegionOverride" class="sr-only">Optional region override</label>
+            <select id="scenarioRegionOverride" class="select-input select-compact">
+              <option value="">Scenario Default Region</option>
+            </select>
+            <button type="button" class="btn-secondary btn-sm" id="scenarioExportJsonBtn" disabled>Export JSON</button>
+            <button type="button" class="btn-secondary btn-sm" data-open-code-modal="scenarios">Copy Python / CLI / MCP</button>
+          </div>
+        </div>
+
+        <div class="preset-cards-grid" id="scenarioPresetGrid" aria-label="Composite scenario presets"></div>
+      </section>
+
+      <div class="canvas-alert" id="scenarioErrorBanner" role="alert" hidden>
+        <div class="canvas-alert-body">
+          <strong>Scenario execution error</strong>
+          <p id="scenarioErrorMessage"></p>
+        </div>
+      </div>
+
+      <section class="scenario-banner card" id="scenarioResultBanner">
+        <div class="scenario-banner-main">
+          <div class="eyebrow" id="scenarioResultEyebrow">Active Composite Scenario</div>
+          <h2 class="scenario-headline" id="scenarioResultTitle">Select an AI-Era Scenario Preset</h2>
+          <p class="scenario-subline" id="scenarioResultDesc">Click any preset card above or run a signed prompt in the Natural-Language Command Bar.</p>
+        </div>
+        <div class="scenario-badges">
+          <div class="meta-badge">
+            <span class="meta-badge-label">Region</span>
+            <span class="meta-badge-val mono" id="scenarioBadgeRegion">—</span>
+          </div>
+          <div class="meta-badge">
+            <span class="meta-badge-label">Scenario Legs</span>
+            <span class="meta-badge-val mono" id="scenarioBadgeLegs">—</span>
+          </div>
+          <div class="meta-badge">
+            <span class="meta-badge-label">Net Output Mult</span>
+            <span class="meta-badge-val mono" id="scenarioBadgeMult">—</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Signed KPI Row (Teal for positive, Terracotta for net negative) -->
+      <section class="section-block">
+        <div class="kpi-grid" id="scenarioKpiGrid"></div>
+      </section>
+
+      <!-- Per-Leg Diverging Bar Chart & Breakdown Table -->
+      <section class="card">
+        <div class="card-head-row">
+          <div>
+            <h2 class="card-title">Signed Per-Leg Economic Breakdown</h2>
+            <p class="card-sub">Positive expansion legs (Maritime Teal) vs. negative displacement legs (Terracotta) summed by exact linear superposition.</p>
+          </div>
+        </div>
+
+        <div id="scenarioDivergingChart" class="plot-box plot-box-diverging" aria-label="Signed composite scenario per-leg diverging bar chart"></div>
+
+        <div class="table-scroll mt-16">
+          <table class="data-table data-table-compact">
+            <thead>
+              <tr>
+                <th scope="col">Sign</th>
+                <th scope="col">Leg Description</th>
+                <th scope="col">BEA Code</th>
+                <th scope="col" class="num">Direct Input</th>
+                <th scope="col" class="num">RPC</th>
+                <th scope="col" class="num">Total Output</th>
+                <th scope="col" class="num">Total Jobs</th>
+                <th scope="col" class="num">Value Added</th>
+                <th scope="col" class="num">Fiscal Tax</th>
+              </tr>
+            </thead>
+            <tbody id="scenarioLegsBody">
+              <tr><td colspan="9" class="empty-cell">Select a scenario to inspect leg-by-leg impacts.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Fiscal & Carbon Summary + Top Impacted Sectors -->
+      <div class="satellite-grid">
+        <article class="card satellite-card">
+          <div class="card-head-row">
+            <div>
+              <h3 class="card-title">Net Fiscal &amp; Carbon Satellites</h3>
+              <p class="card-sub">Signed Federal, State &amp; Local tax balance and EPA USEEIO CO₂e.</p>
+            </div>
+          </div>
+          <div id="scenarioSatelliteBody" class="scenario-satellite-stack"></div>
+        </article>
+
+        <article class="card satellite-card">
+          <div class="card-head-row">
+            <div>
+              <h3 class="card-title">Top Net Impacted Sectors</h3>
+              <p class="card-sub">Largest net regional gainers and contracting sectors across BEA 402.</p>
+            </div>
+          </div>
+          <div class="table-scroll">
+            <table class="data-table data-table-compact">
+              <thead>
+                <tr>
+                  <th scope="col">Code</th>
+                  <th scope="col">Industry</th>
+                  <th scope="col" class="num">Net Output</th>
+                  <th scope="col" class="num">Net Jobs</th>
+                </tr>
+              </thead>
+              <tbody id="scenarioTopSectorsBody">
+                <tr><td colspan="4" class="empty-cell">—</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+      </div>
+    </div>
+
+    <!-- ========================================================================
+         TAB 3: 10-YEAR PROJECT LIFECYCLE (CAPEX -> OPEX NPV)
+         ======================================================================== -->
+    <div id="tabPanelLifecycle" class="mode-workspace" role="tabpanel" aria-labelledby="tabBtnLifecycle" hidden>
+      <section class="card mode-config-card">
+        <div class="card-head-row">
+          <div>
+            <div class="eyebrow">Multi-Year Dynamic Simulation · OMB Real Social Discounting</div>
+            <h1 class="section-title">10-Year Project Lifecycle (CapEx → OpEx NPV)</h1>
+            <p class="section-desc">Model multi-year construction buildout transitioning into permanent steady-state operations with discounted NPV and optional CGE-Lite crowding-out.</p>
+          </div>
+          <div class="mode-action-group">
+            <button type="button" class="btn-secondary btn-sm" id="lifecycleExportJsonBtn" disabled>Export JSON</button>
+            <button type="button" class="btn-secondary btn-sm" data-open-code-modal="lifecycle">Copy Python / CLI / MCP</button>
+          </div>
+        </div>
+
+        <div class="lifecycle-preset-grid" id="lifecyclePresetGrid"></div>
+
+        <div class="lifecycle-controls-bar">
+          <div class="lc-control">
+            <label for="lifecycleRegionSelect" class="mini-label">Study Region</label>
+            <select id="lifecycleRegionSelect" class="select-input select-compact"></select>
+          </div>
+
+          <div class="lc-control">
+            <div class="control-label-row">
+              <label for="lifecycleDiscountInput" class="mini-label">Real Discount Rate</label>
+              <span class="mono mini-value" id="lifecycleDiscountVal">3.5%</span>
+            </div>
+            <input type="range" id="lifecycleDiscountInput" min="2.0" max="7.0" step="0.5" value="3.5" class="range-input" />
+          </div>
+
+          <div class="lc-control lc-toggle-control">
+            <label class="switch-row" for="lifecycleCrowdingToggle">
+              <span class="switch-copy">
+                <span class="switch-title">CGE-Lite Crowding-Out</span>
+                <span class="switch-sub">Compare unconstrained vs constrained</span>
+              </span>
+              <input type="checkbox" id="lifecycleCrowdingToggle" class="switch-input" checked />
+              <span class="switch-track" aria-hidden="true"></span>
+            </label>
+          </div>
+
+          <div class="lc-control" id="lifecycleUnempControl">
+            <div class="control-label-row">
+              <label for="lifecycleUnempInput" class="mini-label">Unemployment Rate</label>
+              <span class="mono mini-value" id="lifecycleUnempVal">3.8%</span>
+            </div>
+            <input type="range" id="lifecycleUnempInput" min="2.0" max="9.0" step="0.1" value="3.8" class="range-input" />
+          </div>
+
+          <div class="lc-control lc-run-wrap">
+            <button type="button" id="runLifecycleBtn" class="btn-primary">
+              <span class="btn-spinner" id="lifecycleSpinner" hidden aria-hidden="true"></span>
+              <span id="lifecycleBtnLabel">Simulate 10-Year NPV</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <div class="canvas-alert" id="lifecycleErrorBanner" role="alert" hidden>
+        <div class="canvas-alert-body">
+          <strong>Lifecycle simulation error</strong>
+          <p id="lifecycleErrorMessage"></p>
+        </div>
+      </div>
+
+      <section class="scenario-banner card" id="lifecycleBanner">
+        <div class="scenario-banner-main">
+          <div class="eyebrow">Active 10-Year Capital Project Trajectory</div>
+          <h2 class="scenario-headline" id="lifecycleHeadline">Loading 10-Year Lifecycle Simulation…</h2>
+          <p class="scenario-subline" id="lifecycleSubline">Evaluating annual CapEx construction and permanent OpEx phases across a 10-year horizon.</p>
+        </div>
+        <div class="scenario-badges">
+          <div class="meta-badge">
+            <span class="meta-badge-label">Horizon</span>
+            <span class="meta-badge-val mono" id="lifecycleBadgeHorizon">10 yrs</span>
+          </div>
+          <div class="meta-badge">
+            <span class="meta-badge-label">Discount Rate</span>
+            <span class="meta-badge-val mono" id="lifecycleBadgeDiscount">3.5%</span>
+          </div>
+          <div class="meta-badge">
+            <span class="meta-badge-label">Avg Crowding φ</span>
+            <span class="meta-badge-val mono" id="lifecycleBadgePhi">—</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- NPV KPI Strip (6 Cards) -->
+      <section class="section-block">
+        <div class="kpi-grid" id="lifecycleKpiGrid"></div>
+      </section>
+
+      <!-- Multi-Year Trajectory Charts -->
+      <div class="satellite-grid">
+        <article class="card">
+          <div class="card-head-row">
+            <div>
+              <h3 class="card-title">Annual Output: Unconstrained vs. CGE-Lite Constrained</h3>
+              <p class="card-sub">Nominal output bars with discounted present value &amp; labor-constrained trajectory.</p>
+            </div>
+          </div>
+          <div id="lifecycleOutputChart" class="plot-box plot-box-lifecycle" aria-label="10-year annual output trajectory chart"></div>
+        </article>
+
+        <article class="card">
+          <div class="card-head-row">
+            <div>
+              <h3 class="card-title">Temporary CapEx Jobs vs. Permanent OpEx Jobs</h3>
+              <p class="card-sub">Distinguishes construction-phase job-years from steady-state permanent employment.</p>
+            </div>
+          </div>
+          <div id="lifecycleJobsChart" class="plot-box plot-box-lifecycle" aria-label="10-year employment trajectory chart"></div>
+        </article>
+      </div>
+
+      <!-- Year-by-Year Audit Table -->
+      <section class="card">
+        <div class="card-head-row">
+          <div>
+            <h3 class="card-title">Year-by-Year Lifecycle Schedule</h3>
+            <p class="card-sub">Annual real cash flows, discount factors, job-years, tax revenues, and EPA CO₂e footprint.</p>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table class="data-table data-table-compact">
+            <thead>
+              <tr>
+                <th scope="col">Year</th>
+                <th scope="col">Phase(s)</th>
+                <th scope="col" class="num">Total Output</th>
+                <th scope="col" class="num">Discounted Output (PV)</th>
+                <th scope="col" class="num">Constrained Output</th>
+                <th scope="col" class="num">Temp Jobs</th>
+                <th scope="col" class="num">Perm Jobs</th>
+                <th scope="col" class="num">Fiscal Tax</th>
+                <th scope="col" class="num">CO₂e (mt)</th>
+              </tr>
+            </thead>
+            <tbody id="lifecycleYearTableBody">
+              <tr><td colspan="9" class="empty-cell">Run simulation to view annual trajectory.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <!-- ========================================================================
+         TAB 4: INDUSTRY CONTRIBUTION (HYPOTHETICAL EXTRACTION METHOD / HEM)
+         ======================================================================== -->
+    <div id="tabPanelContribution" class="mode-workspace" role="tabpanel" aria-labelledby="tabBtnContribution" hidden>
+      <section class="card mode-config-card">
+        <div class="card-head-row">
+          <div>
+            <div class="eyebrow">Modified-SAM Hypothetical Extraction Method (HEM · Watson et al. 2015)</div>
+            <h1 class="section-title">Industry Contribution Analysis — Zero Double-Counting</h1>
+            <p class="section-desc">Measures the exact economic footprint of an existing regional industry by zeroing own-sector feedback loops, preventing naive multiplier overcounting.</p>
+          </div>
+          <div class="mode-action-group">
+            <button type="button" class="btn-secondary btn-sm" id="contribExportJsonBtn" disabled>Export JSON</button>
+            <button type="button" class="btn-secondary btn-sm" data-open-code-modal="contribution">Copy Python / CLI / MCP</button>
+          </div>
+        </div>
+
+        <div class="contrib-controls-bar">
+          <div class="contrib-sync-pill">
+            <span class="contrib-sync-label">Study Region</span>
+            <strong id="contribRegionSummary">—</strong>
+          </div>
+          <div class="contrib-sync-pill">
+            <span class="contrib-sync-label">Target BEA 402 Industry</span>
+            <strong id="contribSectorSummary">—</strong>
+          </div>
+          <div class="contrib-sync-pill">
+            <span class="contrib-sync-label">RPC Model</span>
+            <strong class="mono" id="contribRpcSummary">Gravity</strong>
+          </div>
+          <button type="button" id="runContributionBtn" class="btn-primary contrib-run-btn">
+            <span class="btn-spinner" id="contribSpinner" hidden aria-hidden="true"></span>
+            <span id="contribBtnLabel">Run HEM Contribution</span>
+          </button>
+        </div>
+        <p class="contrib-sync-hint">Synced with your Study Region, BEA 402 Industry &amp; RPC selection in Tab 01. Change them in Tab 01 or re-run here anytime.</p>
+      </section>
+
+      <div class="canvas-alert" id="contribErrorBanner" role="alert" hidden>
+        <div class="canvas-alert-body">
+          <strong>Contribution analysis error</strong>
+          <p id="contribErrorMessage"></p>
+        </div>
+      </div>
+
+      <section class="scenario-banner card" id="contribBanner">
+        <div class="scenario-banner-main">
+          <div class="eyebrow">Exact Regional Industry Footprint (HEM)</div>
+          <h2 class="scenario-headline" id="contribHeadline">Evaluating Regional Industry Contribution…</h2>
+          <p class="scenario-subline" id="contribSubline">Solving modified Leontief-SAM extraction system with own-sector feedback zeroed.</p>
+        </div>
+        <div class="scenario-badges">
+          <div class="meta-badge">
+            <span class="meta-badge-label">HEM Output Mult</span>
+            <span class="meta-badge-val mono" id="contribBadgeMult">—</span>
+          </div>
+          <div class="meta-badge">
+            <span class="meta-badge-label">Overcount Prevented</span>
+            <span class="meta-badge-val mono" id="contribBadgeOvercount">—</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 6 HEM Share & Overcount KPI Cards -->
+      <section class="section-block">
+        <div class="kpi-grid" id="contribKpiGrid"></div>
+      </section>
+
+      <!-- Overcount Callout + Linkage Chart & Table -->
+      <div class="analytics-grid">
+        <article class="card analytics-card">
+          <div class="card-head-row">
+            <div>
+              <h3 class="card-title">HEM Decomposition &amp; Naive Overcount Check</h3>
+              <p class="card-sub">Compares exact Modified-SAM contribution against naive standard multiplier multiplication.</p>
+            </div>
+          </div>
+
+          <div class="callout-note" id="contribOvercountCallout">
+            HEM zeros the target industry's own buy-back loop so regional industry shares never sum above 100% of county GDP.
+          </div>
+
+          <div id="contribChart" class="plot-box plot-box-rpc" aria-label="HEM contribution vs naive overcount comparison chart"></div>
+
+          <div class="table-scroll">
+            <table class="data-table data-table-compact">
+              <thead>
+                <tr>
+                  <th scope="col">HEM Component</th>
+                  <th scope="col" class="num">Output</th>
+                  <th scope="col" class="num">Employment</th>
+                  <th scope="col" class="num">Labor Income</th>
+                  <th scope="col" class="num">Value Added (GDP)</th>
+                </tr>
+              </thead>
+              <tbody id="contribDecompBody">
+                <tr><td colspan="5" class="empty-cell">Waiting for contribution run…</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+
+        <article class="card analytics-card">
+          <div class="card-head-row">
+            <div>
+              <h3 class="card-title">Top 15 Supported Non-Target Regional Sectors</h3>
+              <p class="card-sub">Downstream &amp; upstream regional industries sustained by the extracted sector.</p>
+            </div>
+          </div>
+
+          <div class="table-scroll">
+            <table class="data-table data-table-compact">
+              <thead>
+                <tr>
+                  <th scope="col">Code</th>
+                  <th scope="col">Supported Industry</th>
+                  <th scope="col" class="num">RPC</th>
+                  <th scope="col" class="num">Output</th>
+                  <th scope="col" class="num">Jobs</th>
+                  <th scope="col" class="num">Value Added</th>
+                </tr>
+              </thead>
+              <tbody id="contribSupportedBody">
+                <tr><td colspan="6" class="empty-cell">Waiting for contribution run…</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="contrib-satellite-strip" id="contribSatelliteStrip"></div>
+        </article>
+      </div>
+    </div>
+
     <footer class="site-footer">
       <div class="footer-inner">
-        <span><strong>OpenSAM</strong> · Clean-room open-source regional I-O &amp; SAM engine (MIT License). Built exclusively on public federal statistics (BEA, BLS, US Census Bureau, US EPA).</span>
-        <span class="mono">docs/METHODOLOGY.md</span>
+        <span><strong>OpenSAM v0.2.0</strong> · Clean-room open-source regional I-O &amp; SAM engine (MIT License). Built exclusively on public federal statistics (BEA, BLS, US Census Bureau, US EPA).</span>
+        <span class="mono">docs/METHODOLOGY.md · /llms.txt · /openapi.json</span>
       </div>
     </footer>
+  </div>
+
+  <!-- ==========================================================================
+       "USE IN AI / CODE" EXPORT MODAL (Python SDK | CLI | cURL | MCP Tool Call)
+       ========================================================================== -->
+  <div class="modal-backdrop" id="codeExportModal" role="dialog" aria-modal="true" aria-labelledby="codeModalTitle" hidden>
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <div>
+          <div class="eyebrow">Reproducible Research &amp; AI Agent Integration</div>
+          <h2 class="modal-title" id="codeModalTitle">Use Active Scenario in AI / Code</h2>
+          <p class="modal-sub" id="codeModalSubtitle">Exact code matching the model currently on screen.</p>
+        </div>
+        <button type="button" class="modal-close-btn" id="closeCodeModalBtn" aria-label="Close code modal">&times;</button>
+      </div>
+
+      <div class="modal-tabs" id="codeModalTabs" role="tablist" aria-label="Code export formats">
+        <button type="button" class="modal-tab is-active" role="tab" aria-selected="true" data-code-tab="python">Python SDK</button>
+        <button type="button" class="modal-tab" role="tab" aria-selected="false" data-code-tab="cli">CLI</button>
+        <button type="button" class="modal-tab" role="tab" aria-selected="false" data-code-tab="curl">cURL / REST</button>
+        <button type="button" class="modal-tab" role="tab" aria-selected="false" data-code-tab="mcp">MCP Tool Call</button>
+      </div>
+
+      <div class="modal-body">
+        <pre class="code-pre"><code id="codeModalContent" class="mono"></code></pre>
+      </div>
+
+      <div class="modal-footer">
+        <span class="copy-status mono" id="copyCodeStatus" aria-live="polite"></span>
+        <div class="modal-footer-actions">
+          <button type="button" class="btn-secondary btn-sm" id="closeCodeModalFooterBtn">Close</button>
+          <button type="button" class="btn-primary btn-sm copy-primary-btn" id="copyCodeBtn">Copy Snippet</button>
+        </div>
+      </div>
+    </div>
   </div>
 </body>
 </html>

@@ -1,6 +1,6 @@
 # OpenSAM Scientific Validation & Reconciliation Report
 
-- **Generated (UTC):** `2026-12-14T19:21:58.766185+00:00`
+- **Generated (UTC):** `2026-12-14T19:58:36.370079+00:00`
 - **Overall Audit Status:** **PASS**
 - **Regional SAM Solver:** `opensam.engine.sam.solve_shock`
 

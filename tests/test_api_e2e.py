@@ -63,7 +63,8 @@ def test_health_endpoint() -> None:
     assert data["status"] == "ok"
     assert data["version"] == __version__
     assert data["n_sectors"] == 402
-    assert data["n_counties"] == 100
+    assert data["n_counties"] >= 100
+    assert data["n_states"] >= 1
     assert isinstance(data["vintages"], dict)
     assert len(data["vintages"]) >= 4
 
@@ -77,7 +78,7 @@ def test_regions_endpoint() -> None:
     assert {"triangle", "charlotte", "nc"}.issubset(preset_ids)
 
     counties = data["counties"]
-    assert len(counties) == 101  # 100 NC counties + 37000 statewide
+    assert len(counties) >= 101  # All built states (NC 101 + any additional built states)
     by_fips = {c["fips"]: c for c in counties}
     assert "37000" in by_fips
     assert "37183" in by_fips
