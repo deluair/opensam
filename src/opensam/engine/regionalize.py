@@ -1,0 +1,1407 @@
+"""County-to-BEA-402 industry regionalization and multi-method RPC engine.
+
+Maps county-level unsuppressed NAICS employment and labor income to the 402 BEA detail
+industries, reconciles output and value added to 2025 BEA county GDP by 2-digit sector,
+computes Regional Purchase Coefficients (RPCs) via four selectable methods (doubly-constrained
+gravity, FLQ, AFLQ, SLQ), and constructs regional Leontief I-O models plus inter-county
+MRIO trade and commuting share tensors.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import numpy as np
+import pandas as pd
+
+from opensam.engine.gravity_rpc import (
+    compute_distance_matrix,
+    compute_state_gravity_trade,
+    sector_distance_decay,
+)
+from opensam.engine.national_io import NationalIOModel
+from opensam.schemas import (
+    BEA_NAICS_CROSSWALK_PARQUET,
+    COUNTY_COMMUTING_PARQUET,
+    COUNTY_GDP_BY_SECTOR_PARQUET,
+    COUNTY_GEO_PARQUET,
+    COUNTY_HOUSEHOLDS_PARQUET,
+    COUNTY_INDUSTRY_PARQUET,
+    COUNTY_MACRO_PARQUET,
+    RPCMethod,
+)
+
+# Mapping from BEA sector_group labels to the 20 NAICS2 codes in BEA CAGDP2 county GDP
+SECTOR_GROUP_TO_GDP_NAICS2: dict[str, str] = {
+    "Agriculture, Forestry, Fishing, and Hunting": "11",
+    "Mining": "21",
+    "Utilities": "22",
+    "Construction": "23",
+    "Durable Goods Manufacturing": "31-33",
+    "Nondurable Goods Manufacturing": "31-33",
+    "Wholesale Trade": "42",
+    "Retail Trade": "44-45",
+    "Transportation and Warehousing": "48-49",
+    "Information": "51",
+    "Finance and Insurance": "52",
+    "Real Estate and Rental and Leasing": "53",
+    "Professional and Technical Services": "54",
+    "Management of Companies and Enterprises": "55",
+    "Administrative and Waste Services": "56",
+    "Educational Services": "61",
+    "Health Care and Social Assistance": "62",
+    "Arts, Entertainment, and Recreation": "71",
+    "Accommodation and Food Services": "72",
+    "Other Services, Except Government": "81",
+    "Government": "92",
+}
+
+HOUSEHOLD_BRACKET_COLS: list[str] = [
+    "hh_lt_15k",
+    "hh_15k_30k",
+    "hh_30k_40k",
+    "hh_40k_50k",
+    "hh_50k_75k",
+    "hh_75k_100k",
+    "hh_100k_150k",
+    "hh_150k_200k",
+    "hh_200k_plus",
+]
+
+# Representative mean household incomes per ACS 9-bracket tier (2024 USD) for income shares
+HOUSEHOLD_BRACKET_MIDPOINTS_USD = np.array(
+    [10_000.0, 22_500.0, 35_000.0, 45_000.0, 62_500.0, 87_500.0, 122_500.0, 172_500.0, 300_000.0],
+    dtype=np.float64,
+)
+
+# US Personal Income / GDP ratio (BEA NIPA 2025 benchmark ~0.835)
+US_PI_TO_GDP_RATIO = 0.835
+
+STATE_FIPS_TO_ABBR: dict[str, str] = {
+    "37": "NC",
+}
+
+
+def _read_parquet(path: Path) -> pd.DataFrame:
+    """Read a Parquet file via DuckDB (avoids pyarrow dependency)."""
+    con = duckdb.connect()
+    try:
+        escaped = str(path).replace("'", "''")
+        return con.execute(f"SELECT * FROM read_parquet('{escaped}')").df()
+    finally:
+        con.close()
+
+
+def _spectral_radius_nonneg(mat: np.ndarray, max_iter: int = 80, tol: float = 1e-8) -> float:
+    """Compute dominant eigenvalue (spectral radius) of a non-negative matrix via power iteration."""
+    n = mat.shape[0]
+    if n == 0 or float(mat.max()) <= 0.0:
+        return 0.0
+    v = np.full(n, 1.0 / np.sqrt(n), dtype=np.float64)
+    lam_prev = 0.0
+    for _ in range(max_iter):
+        w = mat @ v
+        norm = float(np.linalg.norm(w))
+        if norm <= 1e-15:
+            return 0.0
+        v = w / norm
+        lam = float(v @ (mat @ v))
+        if abs(lam - lam_prev) <= tol * max(1.0, abs(lam)):
+            return max(0.0, lam)
+        lam_prev = lam
+    return max(0.0, lam_prev)
+
+
+def _expand_naics_range(naics: str) -> list[str]:
+    """Expand hyphenated NAICS sector ranges such as '31-33', '44-45', '48-49'."""
+    if "-" in naics:
+        parts = naics.split("-", 1)
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            lo, hi = int(parts[0]), int(parts[1])
+            if lo <= hi and (hi - lo) <= 10:
+                return [str(k) for k in range(lo, hi + 1)]
+    return [naics]
+
+
+class _NAICSToBEAMapper:
+    """Precomputed NAICS-to-BEA-402 proportional splitter with zero employment loss."""
+
+    def __init__(
+        self,
+        crosswalk_df: pd.DataFrame,
+        national_sectors_df: pd.DataFrame,
+    ) -> None:
+        self.codes: list[str] = national_sectors_df["code"].astype(str).tolist()
+        self.code_to_idx: dict[str, int] = {c: i for i, c in enumerate(self.codes)}
+        self.n_sectors = len(self.codes)
+
+        self.nat_emp = national_sectors_df["national_employment"].to_numpy(dtype=np.float64)
+        self.nat_out_usd = (
+            national_sectors_df["national_output_m"].to_numpy(dtype=np.float64) * 1e6
+        )
+        self.nat_va_usd = national_sectors_df["national_va_m"].to_numpy(dtype=np.float64) * 1e6
+        self.nat_comp_usd = (
+            national_sectors_df["national_comp_m"].to_numpy(dtype=np.float64) * 1e6
+        )
+
+        # Build prefix -> list[detail_code] from crosswalk (non-empty numeric prefixes)
+        self.prefix_to_codes: dict[str, list[str]] = {}
+        self.all_prefixes: list[tuple[str, str]] = []
+        valid_cw = crosswalk_df[crosswalk_df["naics_prefix"].astype(str).str.len() > 0]
+        for row in valid_cw.itertuples(index=False):
+            pref = str(row.naics_prefix).strip()
+            dcode = str(row.detail_code).strip()
+            if dcode not in self.code_to_idx:
+                continue
+            self.prefix_to_codes.setdefault(pref, [])
+            if dcode not in self.prefix_to_codes[pref]:
+                self.prefix_to_codes[pref].append(dcode)
+            self.all_prefixes.append((pref, dcode))
+
+        # Private sector indices for tiny NAICS 99 unclassified residual distribution
+        self.private_mask = (
+            national_sectors_df["sector_group"].astype(str) != "Government"
+        ).to_numpy()
+        self._cache: dict[tuple[str, bool], tuple[np.ndarray, np.ndarray]] = {}
+
+    def _weights_for_codes(self, detail_codes: Sequence[str]) -> tuple[np.ndarray, np.ndarray]:
+        idxs = np.array(
+            [self.code_to_idx[c] for c in detail_codes if c in self.code_to_idx],
+            dtype=np.int64,
+        )
+        if idxs.size == 0:
+            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
+        emp_w = np.maximum(self.nat_emp[idxs], 0.0)
+        if float(emp_w.sum()) > 0.0:
+            w = emp_w / float(emp_w.sum())
+        else:
+            out_w = np.maximum(self.nat_out_usd[idxs], 0.0)
+            if float(out_w.sum()) > 0.0:
+                w = out_w / float(out_w.sum())
+            else:
+                w = np.full(idxs.size, 1.0 / idxs.size, dtype=np.float64)
+        return idxs, w
+
+    def resolve(self, naics: str, has_postal_491: bool) -> tuple[np.ndarray, np.ndarray]:
+        """Return ``(sector_indices, weights)`` summing to 1.0 for a single NAICS code."""
+        key = (naics, has_postal_491)
+        cached = self._cache.get(key)
+        if cached is not None:
+            return cached
+
+        s = str(naics).strip()
+        matched_codes: list[str] = []
+
+        # 1. Special government codes from BEA/QCEW unsuppression
+        if s == "920002" or s == "928110":
+            matched_codes = ["S00500"]
+        elif s == "920001":
+            matched_codes = (
+                ["S00600", "S00101", "S00102"]
+                if has_postal_491
+                else ["S00600", "491000", "S00101", "S00102"]
+            )
+        elif s == "928120":
+            matched_codes = ["S00600"]
+        elif s in ("920011", "920012"):
+            matched_codes = ["GSLGE", "GSLGH", "GSLGO", "S00201", "S00202", "S00203"]
+        elif s.startswith("92"):
+            matched_codes = ["GSLGO", "S00600", "S00201", "S00202", "S00203"]
+        elif s in ("99", "999999"):
+            # Handled after private sectors are mapped
+            res = (np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64))
+            self._cache[key] = res
+            return res
+        else:
+            # 2. Longest prefix match against crosswalk
+            for k in range(len(s), 1, -1):
+                pref = s[:k]
+                if pref in self.prefix_to_codes:
+                    matched_codes = self.prefix_to_codes[pref]
+                    break
+
+            # 3. Parent/residual NAICS shorter than crosswalk prefixes (e.g. '62', '611', '31-33')
+            if not matched_codes:
+                expanded = _expand_naics_range(s)
+                seen: set[str] = set()
+                for exp_pref in expanded:
+                    for cw_pref, dcode in self.all_prefixes:
+                        if cw_pref.startswith(exp_pref) and dcode not in seen:
+                            seen.add(dcode)
+                            matched_codes.append(dcode)
+                # Step up one digit if a 5-digit NAICS wasn't directly listed (e.g. 51731 -> 5173)
+                if not matched_codes:
+                    for k in range(len(s) - 1, 1, -1):
+                        sub_p = s[:k]
+                        for cw_pref, dcode in self.all_prefixes:
+                            if cw_pref.startswith(sub_p) and dcode not in seen:
+                                seen.add(dcode)
+                                matched_codes.append(dcode)
+                        if matched_codes:
+                            break
+
+        res = self._weights_for_codes(matched_codes)
+        self._cache[key] = res
+        return res
+
+
+def map_county_naics_to_bea402(
+    county_ind_df: pd.DataFrame,
+    crosswalk_df: pd.DataFrame,
+    national_sectors_df: pd.DataFrame,
+    county_gdp_df: pd.DataFrame,
+    county_macro_row: pd.Series | dict[str, Any],
+    *,
+    _mapper: _NAICSToBEAMapper | None = None,
+) -> pd.DataFrame:
+    """Map county/regional NAICS employment & labor income to all 402 BEA detail sectors.
+
+    Reconciles industry Output and Value Added to BEA 2025 county GDP by 2-digit sector
+    (`county_gdp_by_sector_nc_2025.parquet`) and total county GDP (`county_macro_nc_2025.parquet`),
+    handles QCEW public education/hospital reclassification into BEA government accounts
+    (`GSLGE`/`GSLGH`), and imputes zero-employment BEA housing (`531HSO`) and customs (`4200ID`).
+
+    Args:
+        county_ind_df: County (or multi-county) rows from ``county_industry_nc_2025.parquet``.
+        crosswalk_df: BEA-to-NAICS crosswalk from ``bea_naics_crosswalk.parquet``.
+        national_sectors_df: 402-row national sector table from ``national_sectors_2025.parquet``.
+        county_gdp_df: County (or multi-county) rows from ``county_gdp_by_sector_nc_2025.parquet``.
+        county_macro_row: Series or dict with county/region BEA macro aggregates (``gdp_2025_k``,
+            ``personal_income_2025_k``, ``earnings_place_of_work_2025_k``, etc.).
+
+    Returns:
+        402-row DataFrame aligned strictly with ``national_sectors_df["code"]`` containing:
+        ``code, name, summary_code, sector_group, naics2, employment, labor_income_usd,
+        output_usd, value_added_usd, topi_usd, gos_usd``.
+    """
+    mapper = _mapper if _mapper is not None else _NAICSToBEAMapper(crosswalk_df, national_sectors_df)
+    n = mapper.n_sectors
+    code_to_idx = mapper.code_to_idx
+
+    emp = np.zeros(n, dtype=np.float64)
+    li = np.zeros(n, dtype=np.float64)
+    unclass_emp = 0.0
+    unclass_li = 0.0
+
+    if not county_ind_df.empty:
+        grouped = (
+            county_ind_df.groupby("naics", sort=False)[["employment", "labor_income_usd"]]
+            .sum()
+            .reset_index()
+        )
+        has_postal_491 = bool(
+            (grouped["naics"].astype(str).str.startswith("491") & (grouped["employment"] > 0.0)).any()
+        )
+        for row in grouped.itertuples(index=False):
+            naics_code = str(row.naics).strip()
+            e_val = float(row.employment)
+            l_val = float(row.labor_income_usd)
+            if e_val == 0.0 and l_val == 0.0:
+                continue
+            if naics_code in ("99", "999999"):
+                unclass_emp += e_val
+                unclass_li += l_val
+                continue
+            idxs, weights = mapper.resolve(naics_code, has_postal_491)
+            if idxs.size > 0:
+                emp[idxs] += e_val * weights
+                li[idxs] += l_val * weights
+            else:
+                unclass_emp += e_val
+                unclass_li += l_val
+
+    # Distribute unclassified NAICS 99 proportionally across local private sectors (zero jobs lost)
+    if unclass_emp > 0.0 or unclass_li > 0.0:
+        priv_emp = np.where(mapper.private_mask, emp, 0.0)
+        if float(priv_emp.sum()) > 0.0:
+            w_priv = priv_emp / float(priv_emp.sum())
+        else:
+            nat_priv = np.where(mapper.private_mask, np.maximum(mapper.nat_emp, 0.0), 0.0)
+            w_priv = nat_priv / float(nat_priv.sum())
+        emp += unclass_emp * w_priv
+        li += unclass_li * w_priv
+
+    # Prepare 2-digit county GDP lookup (in USD)
+    gdp_by_naics2: dict[str, float] = {}
+    if not county_gdp_df.empty:
+        g_agg = county_gdp_df.groupby("naics2", sort=False)["gdp_2025_k"].sum()
+        gdp_by_naics2 = {str(k): max(0.0, float(v) * 1000.0) for k, v in g_agg.items()}
+
+    macro_gdp_usd = max(0.0, float(county_macro_row["gdp_2025_k"]) * 1000.0)
+    macro_pi_usd = max(0.0, float(county_macro_row["personal_income_2025_k"]) * 1000.0)
+
+    # Reallocate QCEW public K-12/university overflow (61 -> GSLGE) and public hospital overflow
+    # (622 -> GSLGH) so BEA private GDP accounts and BEA government accounts stay aligned.
+    sec_groups = national_sectors_df["sector_group"].astype(str).tolist()
+    naics2_arr = np.array(
+        [SECTOR_GROUP_TO_GDP_NAICS2[g] for g in sec_groups],
+        dtype=object,
+    )
+
+    if "61" in gdp_by_naics2 and "GSLGE" in code_to_idx:
+        gdp_61 = gdp_by_naics2["61"]
+        mask_61 = naics2_arr == "61"
+        li_61 = float(li[mask_61].sum())
+        if li_61 > 0.90 * gdp_61:
+            excess_li = li_61 - 0.85 * gdp_61
+            pub_edu_codes = [c for c in ("611100", "611A00", "611B00") if c in code_to_idx]
+            pub_idxs = np.array([code_to_idx[c] for c in pub_edu_codes], dtype=np.int64)
+            avail_li = float(li[pub_idxs].sum())
+            if avail_li > 0.0 and excess_li > 0.0:
+                transfer_li = min(excess_li, 0.98 * avail_li)
+                frac = transfer_li / avail_li
+                moved_emp = float((emp[pub_idxs] * frac).sum())
+                moved_li = float((li[pub_idxs] * frac).sum())
+                emp[pub_idxs] *= 1.0 - frac
+                li[pub_idxs] *= 1.0 - frac
+                gslge_idx = code_to_idx["GSLGE"]
+                emp[gslge_idx] += moved_emp
+                li[gslge_idx] += moved_li
+
+    if "62" in gdp_by_naics2 and "622000" in code_to_idx and "GSLGH" in code_to_idx:
+        gdp_62 = gdp_by_naics2["62"]
+        mask_62 = naics2_arr == "62"
+        li_62 = float(li[mask_62].sum())
+        hosp_idx = code_to_idx["622000"]
+        if li_62 > 0.92 * gdp_62 and li[hosp_idx] > 0.0:
+            excess_li = min(li_62 - 0.86 * gdp_62, 0.92 * float(li[hosp_idx]))
+            if excess_li > 0.0:
+                frac = excess_li / float(li[hosp_idx])
+                moved_emp = float(emp[hosp_idx]) * frac
+                moved_li = float(li[hosp_idx]) * frac
+                emp[hosp_idx] -= moved_emp
+                li[hosp_idx] -= moved_li
+                gslgh_idx = code_to_idx["GSLGH"]
+                emp[gslgh_idx] += moved_emp
+                li[gslgh_idx] += moved_li
+
+    # Compute unscaled county output and value-added priors from employment & local wage productivity
+    jobs_per_m_nat = national_sectors_df["jobs_per_million_output"].to_numpy(dtype=np.float64)
+    va_per_out_nat = national_sectors_df["va_per_output"].to_numpy(dtype=np.float64)
+    topi_per_out_nat = national_sectors_df["topi_per_output"].to_numpy(dtype=np.float64)
+
+    out_per_job_nat = np.divide(
+        1e6,
+        jobs_per_m_nat,
+        out=np.zeros(n, dtype=np.float64),
+        where=jobs_per_m_nat > 0.0,
+    )
+    comp_per_job_nat = np.divide(
+        mapper.nat_comp_usd,
+        mapper.nat_emp,
+        out=np.zeros(n, dtype=np.float64),
+        where=mapper.nat_emp > 0.0,
+    )
+    local_li_per_job = np.divide(
+        li,
+        emp,
+        out=np.zeros(n, dtype=np.float64),
+        where=emp > 0.0,
+    )
+    wage_ratio = np.divide(
+        local_li_per_job,
+        comp_per_job_nat,
+        out=np.ones(n, dtype=np.float64),
+        where=(emp > 0.0) & (comp_per_job_nat > 0.0),
+    )
+    # Square-root productivity adjustment captures regional wage/capital intensity without noise blowup
+    prod_adj = np.clip(np.sqrt(np.maximum(wage_ratio, 0.01)), 0.65, 1.80)
+    output_raw = emp * out_per_job_nat * prod_adj
+    va_raw = output_raw * va_per_out_nat
+
+    # Impute zero-employment special BEA sectors: 531HSO (Owner-occupied housing) & 4200ID (Customs)
+    us_gdp_usd = float(mapper.nat_va_usd.sum())
+    us_pi_usd = us_gdp_usd * US_PI_TO_GDP_RATIO
+    if "531HSO" in code_to_idx and us_gdp_usd > 0.0:
+        hso_idx = code_to_idx["531HSO"]
+        gdp_share = macro_gdp_usd / us_gdp_usd
+        pi_share = macro_pi_usd / us_pi_usd if us_pi_usd > 0.0 else gdp_share
+        hso_share = 0.5 * gdp_share + 0.5 * pi_share
+        va_raw[hso_idx] = float(mapper.nat_va_usd[hso_idx]) * hso_share
+        if va_per_out_nat[hso_idx] > 0.0:
+            output_raw[hso_idx] = va_raw[hso_idx] / va_per_out_nat[hso_idx]
+
+    if "4200ID" in code_to_idx:
+        cid_idx = code_to_idx["4200ID"]
+        mask_42_other = (naics2_arr == "42") & (np.arange(n) != cid_idx)
+        nat_va_42_other = float(mapper.nat_va_usd[mask_42_other].sum())
+        reg_va_42_other = float(va_raw[mask_42_other].sum())
+        if nat_va_42_other > 0.0 and reg_va_42_other > 0.0:
+            va_raw[cid_idx] = float(mapper.nat_va_usd[cid_idx]) * (
+                reg_va_42_other / nat_va_42_other
+            )
+            if va_per_out_nat[cid_idx] > 0.0:
+                output_raw[cid_idx] = va_raw[cid_idx] / va_per_out_nat[cid_idx]
+
+    # Reconcile every 2-digit NAICS2 sector group to exact BEA 2025 county GDP
+    output_usd = output_raw.copy()
+    va_usd = va_raw.copy()
+
+    if gdp_by_naics2:
+        for n2, target_gdp in gdp_by_naics2.items():
+            grp_mask = naics2_arr == n2
+            if not np.any(grp_mask):
+                continue
+            if target_gdp <= 0.0:
+                output_usd[grp_mask] = 0.0
+                va_usd[grp_mask] = 0.0
+                continue
+            raw_va_sum = float(va_raw[grp_mask].sum())
+            if raw_va_sum > 0.0:
+                kappa = target_gdp / raw_va_sum
+                output_usd[grp_mask] = output_raw[grp_mask] * kappa
+                va_usd[grp_mask] = va_raw[grp_mask] * kappa
+            else:
+                # Tiny rural county where BEA reports positive GDP but CBP/QCEW had 0 cells
+                pos_nat = grp_mask & (mapper.nat_va_usd > 0.0) & (va_per_out_nat > 0.0)
+                nat_va_sum = float(mapper.nat_va_usd[pos_nat].sum())
+                if nat_va_sum > 0.0:
+                    va_alloc = target_gdp * (mapper.nat_va_usd[pos_nat] / nat_va_sum)
+                    va_usd[pos_nat] = va_alloc
+                    output_usd[pos_nat] = va_alloc / va_per_out_nat[pos_nat]
+    elif macro_gdp_usd > 0.0 and float(va_raw.sum()) > 0.0:
+        kappa = macro_gdp_usd / float(va_raw.sum())
+        output_usd = output_raw * kappa
+        va_usd = va_raw * kappa
+
+    # Final tiny macro GDP alignment (ensures exact match to county_macro.gdp_2025_k)
+    va_tot = float(va_usd.sum())
+    if macro_gdp_usd > 0.0 and va_tot > 0.0:
+        macro_scale = macro_gdp_usd / va_tot
+        if abs(macro_scale - 1.0) > 1e-6 and 0.5 <= macro_scale <= 2.0:
+            output_usd *= macro_scale
+            va_usd *= macro_scale
+
+    topi_usd = output_usd * topi_per_out_nat
+    gos_usd = va_usd - li - topi_usd
+
+    return pd.DataFrame(
+        {
+            "code": mapper.codes,
+            "name": national_sectors_df["name"].astype(str).tolist(),
+            "summary_code": national_sectors_df["summary_code"].astype(str).tolist(),
+            "sector_group": sec_groups,
+            "naics2": naics2_arr.tolist(),
+            "employment": emp,
+            "labor_income_usd": li,
+            "output_usd": output_usd,
+            "value_added_usd": va_usd,
+            "topi_usd": topi_usd,
+            "gos_usd": gos_usd,
+        }
+    )
+
+
+def compute_slq_vector(
+    reg_emp: np.ndarray,
+    reg_output: np.ndarray,
+    nat_emp: np.ndarray,
+    nat_output: np.ndarray,
+) -> np.ndarray:
+    """Compute Simple Location Quotient (SLQ) across all 402 sectors.
+
+    Uses employment shares for all sectors with positive national employment and output
+    shares for zero-employment BEA sectors (``531HSO`` owner-occupied housing, ``4200ID``).
+    """
+    reg_emp_tot = float(reg_emp.sum())
+    nat_emp_tot = float(nat_emp.sum())
+    reg_out_tot = float(reg_output.sum())
+    nat_out_tot = float(nat_output.sum())
+
+    slq = np.zeros_like(reg_emp, dtype=np.float64)
+    has_nat_emp = nat_emp > 0.0
+
+    if reg_emp_tot > 0.0 and nat_emp_tot > 0.0:
+        reg_share = reg_emp / reg_emp_tot
+        nat_share = nat_emp / nat_emp_tot
+        slq = np.divide(reg_share, nat_share, out=slq, where=has_nat_emp & (nat_share > 0.0))
+
+    zero_nat_emp = (~has_nat_emp) & (nat_output > 0.0)
+    if reg_out_tot > 0.0 and nat_out_tot > 0.0 and np.any(zero_nat_emp):
+        reg_out_share = reg_output / reg_out_tot
+        nat_out_share = nat_output / nat_out_tot
+        slq[zero_nat_emp] = np.divide(
+            reg_out_share[zero_nat_emp],
+            nat_out_share[zero_nat_emp],
+            out=np.zeros(int(zero_nat_emp.sum()), dtype=np.float64),
+            where=nat_out_share[zero_nat_emp] > 0.0,
+        )
+
+    return np.maximum(slq, 0.0)
+
+
+def compute_rpc_from_lq(
+    method: RPCMethod,
+    slq: np.ndarray,
+    reg_supply: np.ndarray,
+    reg_demand: np.ndarray,
+    reg_total_emp: float,
+    nat_total_emp: float,
+    flq_delta: float = 0.25,
+) -> np.ndarray:
+    """Compute length-402 RPC vector in ``[0, 1]`` for ``slq``, ``flq``, or ``aflq``.
+
+    - ``slq``: ``min(1.0, SLQ_i)``
+    - ``flq``: Flegg Location Quotient ``min(1.0, lambda* * SLQ_i, S_i^r / D_i^r)`` where
+      ``lambda* = [log2(1 + E^r / E^US)]^delta`` (Flegg, Webber & Elliott 1995).
+    - ``aflq``: Augmented FLQ adding the regional specialization factor ``log2(1 + SLQ_i)``
+      when ``SLQ_i > 1`` (Flegg & Webber 2000), capped at ``min(1.0, S_i^r / D_i^r)``.
+    """
+    if method == "slq":
+        return np.clip(np.minimum(1.0, slq), 0.0, 1.0)
+
+    if reg_total_emp <= 0.0 or nat_total_emp <= 0.0:
+        return np.zeros_like(slq, dtype=np.float64)
+
+    emp_ratio = max(0.0, float(reg_total_emp) / float(nat_total_emp))
+    lam_star = float(np.log2(1.0 + emp_ratio)) ** float(flq_delta)
+
+    # Supply-demand pooling upper bound: region cannot self-supply more than S_i^r / D_i^r
+    sd_cap = np.divide(
+        reg_supply,
+        reg_demand,
+        out=np.zeros_like(reg_supply, dtype=np.float64),
+        where=reg_demand > 0.0,
+    )
+    sd_cap = np.minimum(1.0, np.maximum(sd_cap, 0.0))
+
+    if method == "flq":
+        raw = lam_star * slq
+        return np.clip(np.minimum(raw, sd_cap), 0.0, 1.0)
+
+    if method == "aflq":
+        spec_factor = np.where(slq > 1.0, np.log2(1.0 + slq), 1.0)
+        raw = lam_star * slq * spec_factor
+        return np.clip(np.minimum(raw, sd_cap), 0.0, 1.0)
+
+    raise ValueError(f"compute_rpc_from_lq does not handle method={method!r}")
+
+
+@dataclass
+class RegionalModelData:
+    """Complete regionalized 402-sector I-O model and SAM household calibration data.
+
+    Directly consumed by ``sam.py`` (Type I / Type SAM closure, fiscal, supply-chain paths,
+    uncertainty) and ``mrio.py`` (multi-county spillovers).
+    """
+
+    fips_list: list[str]
+    constituent_fips: list[str]
+    region_name: str
+    state_abbr: str
+    rpc_method: RPCMethod
+    flq_delta: float
+    beta_scale: float
+
+    codes: list[str]
+    sector_names: list[str]
+    sector_groups: list[str]
+    sectors_df: pd.DataFrame
+
+    # Regionalized I-O matrices (402 x 402) and RPC vector (402,)
+    rpc: np.ndarray
+    A_dom_nat: np.ndarray
+    A_reg: np.ndarray
+    L_type_i: np.ndarray
+    spectral_radius: float
+
+    # Regional 402-sector accounts (USD and jobs)
+    output: np.ndarray
+    value_added: np.ndarray
+    labor_income: np.ndarray
+    employment: np.ndarray
+    gross_demand: np.ndarray
+
+    # Regionalized direct economic coefficient vectors (length 402)
+    jobs_per_million_output: np.ndarray
+    jobs_per_dollar_output: np.ndarray
+    labor_income_per_output: np.ndarray
+    va_per_output: np.ndarray
+    topi_per_output: np.ndarray
+    pce_shares: np.ndarray
+    regional_pce_vector: np.ndarray
+
+    # Regional macro & household SAM closure parameters
+    gdp_usd: float
+    personal_income_usd: float
+    population: float
+    earnings_place_of_work_usd: float
+    effective_social_ins_rate: float
+    commuting_retention_rate: float
+    household_bracket_names: list[str]
+    household_bracket_counts: np.ndarray
+    household_bracket_shares: np.ndarray
+    household_income_shares: np.ndarray
+    median_household_income: float
+    total_households: float
+    agg_household_income_usd: float
+    data_vintages: dict[str, str] = field(default_factory=dict)
+
+    def sector_index(self, code: str) -> int:
+        """Return zero-based index for a BEA 402 detail sector code."""
+        try:
+            return self.codes.index(code)
+        except ValueError as exc:
+            raise KeyError(f"Unknown BEA detail sector code: {code!r}") from exc
+
+    def type_i_output_multipliers(self) -> np.ndarray:
+        """Return length-402 Type I output multipliers ``1^T L_type_i``."""
+        return self.L_type_i.sum(axis=0)
+
+    def type_i_employment_multipliers(self) -> np.ndarray:
+        """Return length-402 Type I employment multipliers."""
+        tot_jobs = self.jobs_per_dollar_output @ self.L_type_i
+        return np.divide(
+            tot_jobs,
+            self.jobs_per_dollar_output,
+            out=np.zeros_like(tot_jobs),
+            where=self.jobs_per_dollar_output > 0.0,
+        )
+
+
+@dataclass
+class _StatePrecomputed:
+    """Cached per-state 100-county x 402-sector accounts and distance matrix."""
+
+    state_prefix: str
+    state_abbr: str
+    county_fips: list[str]
+    fips_to_pos: dict[str, int]
+    county_names: list[str]
+    dist_km: np.ndarray  # (R, R)
+    betas: np.ndarray  # (402,)
+    supply_matrix: np.ndarray  # (R, 402) USD
+    demand_matrix: np.ndarray  # (R, 402) USD
+    emp_matrix: np.ndarray  # (R, 402) jobs
+    li_matrix: np.ndarray  # (R, 402) USD
+    va_matrix: np.ndarray  # (R, 402) USD
+    rous_supply: np.ndarray  # (402,) USD
+    rous_demand: np.ndarray  # (402,) USD
+    gravity_cache: dict[float, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
+
+
+class Regionalizer:
+    """Builds regionalized 402-sector I-O models and MRIO trade tensors for NC counties."""
+
+    def __init__(
+        self,
+        national_io: NationalIOModel | None = None,
+        *,
+        crosswalk_path: Path = BEA_NAICS_CROSSWALK_PARQUET,
+        county_industry_path: Path = COUNTY_INDUSTRY_PARQUET,
+        county_gdp_path: Path = COUNTY_GDP_BY_SECTOR_PARQUET,
+        county_macro_path: Path = COUNTY_MACRO_PARQUET,
+        county_households_path: Path = COUNTY_HOUSEHOLDS_PARQUET,
+        county_commuting_path: Path = COUNTY_COMMUTING_PARQUET,
+        county_geo_path: Path = COUNTY_GEO_PARQUET,
+    ) -> None:
+        self.nat = national_io if national_io is not None else NationalIOModel(year=2025)
+        self.crosswalk_df = _read_parquet(crosswalk_path)
+        self.county_ind_df = _read_parquet(county_industry_path)
+        self.county_gdp_df = _read_parquet(county_gdp_path)
+        self.county_macro_df = _read_parquet(county_macro_path)
+        self.county_hh_df = _read_parquet(county_households_path)
+        self.county_comm_df = _read_parquet(county_commuting_path)
+        self.county_geo_df = _read_parquet(county_geo_path)
+
+        # Normalize FIPS strings to 5-digit zero-padded strings
+        for df, col in (
+            (self.county_ind_df, "fips"),
+            (self.county_gdp_df, "fips"),
+            (self.county_macro_df, "fips"),
+            (self.county_hh_df, "fips"),
+            (self.county_geo_df, "fips"),
+        ):
+            df[col] = df[col].astype(str).str.zfill(5)
+        self.county_comm_df["work_fips"] = self.county_comm_df["work_fips"].astype(str).str.zfill(5)
+        self.county_comm_df["home_fips"] = self.county_comm_df["home_fips"].astype(str).str.zfill(5)
+
+        self._mapper = _NAICSToBEAMapper(self.crosswalk_df, self.nat.sectors_df)
+        self._macro_by_fips = self.county_macro_df.set_index("fips")
+        self._hh_by_fips = self.county_hh_df.set_index("fips")
+        self._ind_by_fips: dict[str, pd.DataFrame] = {
+            str(k): grp for k, grp in self.county_ind_df.groupby("fips", sort=False)
+        }
+        self._gdp_by_fips: dict[str, pd.DataFrame] = {
+            str(k): grp for k, grp in self.county_gdp_df.groupby("fips", sort=False)
+        }
+
+        # National USD reference vectors (NPZ stores millions of 2025 USD)
+        self._nat_x_usd = self.nat.x * 1e6
+        self._nat_va_usd = self.nat.va * 1e6
+        self._nat_pce_usd = np.maximum(self.nat.pce, 0.0) * 1e6
+        self._nat_fd_other_usd = np.maximum(self.nat.fd_dom - self.nat.pce, 0.0) * 1e6
+        self._nat_gross_demand_usd = (
+            self.nat.A_dom @ self._nat_x_usd + self._nat_pce_usd + self._nat_fd_other_usd
+        )
+        self._nat_emp = self.nat.sectors_df["national_employment"].to_numpy(dtype=np.float64)
+        self._nat_gdp_usd = float(self._nat_va_usd.sum())
+        self._nat_pi_usd = self._nat_gdp_usd * US_PI_TO_GDP_RATIO
+        pce_sum = float(self._nat_pce_usd.sum())
+        self._pce_shares = (
+            self._nat_pce_usd / pce_sum if pce_sum > 0.0 else np.zeros_like(self._nat_pce_usd)
+        )
+        self._betas = sector_distance_decay(
+            self.nat.codes, self.nat.sectors_df["sector_group"].astype(str).tolist()
+        )
+        self._state_cache: dict[str, _StatePrecomputed] = {}
+
+    def available_counties(self) -> pd.DataFrame:
+        """Return available county & statewide FIPS metadata table."""
+        cols = ["fips", "name", "gdp_2025_k", "personal_income_2025_k", "population_2025"]
+        return self.county_macro_df[cols].sort_values("fips").reset_index(drop=True)
+
+    def _compute_regional_gross_demand(
+        self,
+        output_usd: np.ndarray,
+        gdp_usd: float,
+        pi_usd: float,
+    ) -> np.ndarray:
+        """Compute length-402 regional gross commodity demand ``D^r`` in USD.
+
+        ``D^r = A_dom_nat @ x^r + w_pce^r * PCE_US + w_gdp^r * max(0, FD_dom_US - PCE_US)``
+        where ``A_dom_nat = D @ U_dom_nat @ diag(x_nat)^(-1)`` satisfies exact national
+        supply-demand balance ``A_dom_nat @ x_US + FD_dom_US = x_US``.
+        """
+        interm = self.nat.A_dom @ output_usd
+        w_pce = max(0.0, pi_usd) / self._nat_pi_usd if self._nat_pi_usd > 0.0 else 0.0
+        w_gdp = max(0.0, gdp_usd) / self._nat_gdp_usd if self._nat_gdp_usd > 0.0 else 0.0
+        demand = interm + w_pce * self._nat_pce_usd + w_gdp * self._nat_fd_other_usd
+        return np.maximum(demand, 0.0)
+
+    def _get_state_precomputed(self, state_prefix: str = "37") -> _StatePrecomputed:
+        """Build and cache 100-county supply/demand matrices & Gazetteer distances for a state."""
+        cached = self._state_cache.get(state_prefix)
+        if cached is not None:
+            return cached
+
+        state_macro = self.county_macro_df[
+            self.county_macro_df["fips"].str.startswith(state_prefix)
+            & (~self.county_macro_df["fips"].str.endswith("000"))
+        ].sort_values("fips")
+        if state_macro.empty:
+            raise ValueError(f"No county records found for state prefix {state_prefix!r}")
+
+        county_fips = state_macro["fips"].tolist()
+        county_names = state_macro["name"].astype(str).tolist()
+        r = len(county_fips)
+        n = len(self.nat.codes)
+
+        supply_mat = np.zeros((r, n), dtype=np.float64)
+        demand_mat = np.zeros((r, n), dtype=np.float64)
+        emp_mat = np.zeros((r, n), dtype=np.float64)
+        li_mat = np.zeros((r, n), dtype=np.float64)
+        va_mat = np.zeros((r, n), dtype=np.float64)
+
+        empty_ind = self.county_ind_df.iloc[0:0]
+        empty_gdp = self.county_gdp_df.iloc[0:0]
+
+        for idx, fips in enumerate(county_fips):
+            ind_df = self._ind_by_fips.get(fips, empty_ind)
+            gdp_df = self._gdp_by_fips.get(fips, empty_gdp)
+            m_row = self._macro_by_fips.loc[fips]
+            mapped = map_county_naics_to_bea402(
+                ind_df,
+                self.crosswalk_df,
+                self.nat.sectors_df,
+                gdp_df,
+                m_row,
+                _mapper=self._mapper,
+            )
+            out_v = mapped["output_usd"].to_numpy(dtype=np.float64)
+            supply_mat[idx] = out_v
+            emp_mat[idx] = mapped["employment"].to_numpy(dtype=np.float64)
+            li_mat[idx] = mapped["labor_income_usd"].to_numpy(dtype=np.float64)
+            va_mat[idx] = mapped["value_added_usd"].to_numpy(dtype=np.float64)
+            demand_mat[idx] = self._compute_regional_gross_demand(
+                out_v,
+                gdp_usd=float(m_row["gdp_2025_k"]) * 1000.0,
+                pi_usd=float(m_row["personal_income_2025_k"]) * 1000.0,
+            )
+
+        dist_km = compute_distance_matrix(self.county_geo_df, county_fips)
+        rous_supply = np.maximum(self._nat_x_usd - supply_mat.sum(axis=0), 0.0)
+        rous_demand = np.maximum(self._nat_gross_demand_usd - demand_mat.sum(axis=0), 0.0)
+
+        geo_sub = self.county_geo_df[self.county_geo_df["fips"] == county_fips[0]]
+        state_abbr = (
+            str(geo_sub["state_abbr"].iloc[0])
+            if not geo_sub.empty
+            else STATE_FIPS_TO_ABBR.get(state_prefix, "US")
+        )
+
+        pre = _StatePrecomputed(
+            state_prefix=state_prefix,
+            state_abbr=state_abbr,
+            county_fips=county_fips,
+            fips_to_pos={f: i for i, f in enumerate(county_fips)},
+            county_names=county_names,
+            dist_km=dist_km,
+            betas=self._betas,
+            supply_matrix=supply_mat,
+            demand_matrix=demand_mat,
+            emp_matrix=emp_mat,
+            li_matrix=li_mat,
+            va_matrix=va_mat,
+            rous_supply=rous_supply,
+            rous_demand=rous_demand,
+        )
+        self._state_cache[state_prefix] = pre
+        return pre
+
+    def _get_state_gravity(
+        self,
+        state_prefix: str,
+        beta_scale: float = 1.0,
+    ) -> tuple[_StatePrecomputed, np.ndarray, np.ndarray]:
+        """Return cached ``(state_precomputed, rpc_matrix, trade_flows)`` for a state."""
+        pre = self._get_state_precomputed(state_prefix)
+        key = round(float(beta_scale), 5)
+        cached = pre.gravity_cache.get(key)
+        if cached is None:
+            rpc_mat, flows = compute_state_gravity_trade(
+                pre.county_fips,
+                pre.supply_matrix,
+                pre.demand_matrix,
+                pre.dist_km,
+                pre.betas,
+                pre.rous_supply,
+                pre.rous_demand,
+                beta_scale=float(beta_scale),
+            )
+            cached = (rpc_mat, flows)
+            pre.gravity_cache[key] = cached
+        return pre, cached[0], cached[1]
+
+    def _resolve_region(self, fips_list: Sequence[str]) -> tuple[list[str], list[str], str, str, bool]:
+        """Validate and expand requested FIPS list into constituent 5-digit county FIPS."""
+        if not fips_list:
+            raise ValueError("fips_list must contain at least one 5-digit FIPS code.")
+        cleaned = [str(f).strip().zfill(5) for f in fips_list]
+        state_prefixes = {f[:2] for f in cleaned}
+        if len(state_prefixes) != 1:
+            raise ValueError(f"All FIPS in a region must belong to the same state, got {cleaned}")
+        state_prefix = next(iter(state_prefixes))
+        pre = self._get_state_precomputed(state_prefix)
+
+        is_statewide = len(cleaned) == 1 and cleaned[0].endswith("000")
+        if is_statewide:
+            state_fips = cleaned[0]
+            if state_fips not in self._macro_by_fips.index:
+                raise KeyError(f"Unknown statewide FIPS code: {state_fips!r}")
+            constituent = list(pre.county_fips)
+            region_name = str(self._macro_by_fips.loc[state_fips, "name"])
+            return cleaned, constituent, region_name, pre.state_abbr, True
+
+        # Deduplicate while preserving order
+        constituent = list(dict.fromkeys(cleaned))
+        unknown = [f for f in constituent if f not in pre.fips_to_pos]
+        if unknown:
+            raise KeyError(f"Unknown county FIPS codes: {unknown}")
+
+        if len(constituent) == 1:
+            region_name = str(self._macro_by_fips.loc[constituent[0], "name"])
+        else:
+            short_names = [
+                str(self._macro_by_fips.loc[f, "name"]).split(",")[0].strip()
+                for f in constituent[:4]
+            ]
+            suffix = f" + {len(constituent) - 4} more" if len(constituent) > 4 else ""
+            region_name = f"{', '.join(short_names)}{suffix} ({len(constituent)} counties, {pre.state_abbr})"
+
+        return constituent, constituent, region_name, pre.state_abbr, False
+
+    def _commuting_retention_for_region(
+        self,
+        constituent_fips: Sequence[str],
+        is_statewide: bool,
+        state_fips: str,
+    ) -> float:
+        """Compute exact LODES 2024 workplace-to-resident earnings retention for a region.
+
+        For multi-county regions (e.g., Wake + Durham + Orange), cross-county commuters who
+        work in one member county and live in another member county are properly retained
+        inside the combined regional boundary.
+        """
+        if is_statewide:
+            return float(
+                np.clip(
+                    self._macro_by_fips.loc[state_fips, "lodes_commute_retention_rate"],
+                    0.05,
+                    1.0,
+                )
+            )
+        if len(constituent_fips) == 1:
+            return float(
+                np.clip(
+                    self._macro_by_fips.loc[constituent_fips[0], "lodes_commute_retention_rate"],
+                    0.05,
+                    1.0,
+                )
+            )
+
+        fips_set = set(constituent_fips)
+        sub = self.county_comm_df[self.county_comm_df["work_fips"].isin(fips_set)]
+        total_work_jobs = float(sub["jobs_total"].sum())
+        if total_work_jobs <= 0.0:
+            sub_macro = self._macro_by_fips.loc[list(constituent_fips)]
+            w = np.maximum(sub_macro["earnings_place_of_work_2025_k"].to_numpy(dtype=np.float64), 1.0)
+            rates = sub_macro["lodes_commute_retention_rate"].to_numpy(dtype=np.float64)
+            return float(np.clip(np.average(rates, weights=w), 0.05, 1.0))
+
+        # Weight higher-wage jobs slightly more closely to earnings using LODES wage brackets
+        # (10k low, 28k mid, 85k high proxy matching unsuppress.py earnings retention)
+        in_region = sub["home_fips"].isin(fips_set)
+        earn_proxy = (
+            sub["jobs_low_wage"].to_numpy(dtype=np.float64) * 10.0
+            + sub["jobs_mid_wage"].to_numpy(dtype=np.float64) * 28.0
+            + sub["jobs_high_wage"].to_numpy(dtype=np.float64) * 85.0
+        )
+        tot_earn_proxy = float(earn_proxy.sum())
+        if tot_earn_proxy > 0.0:
+            retained = float(earn_proxy[in_region.to_numpy()].sum()) / tot_earn_proxy
+        else:
+            retained = float(sub.loc[in_region, "jobs_total"].sum()) / total_work_jobs
+        return float(np.clip(retained, 0.05, 1.0))
+
+    def _household_distribution(
+        self,
+        constituent_fips: Sequence[str],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float]:
+        """Aggregate ACS 2024 9-bracket household distribution across constituent counties."""
+        valid = [f for f in constituent_fips if f in self._hh_by_fips.index]
+        if not valid:
+            counts = np.zeros(len(HOUSEHOLD_BRACKET_COLS), dtype=np.float64)
+            shares = np.full(len(HOUSEHOLD_BRACKET_COLS), 1.0 / len(HOUSEHOLD_BRACKET_COLS))
+            return counts, shares, shares.copy(), 65_000.0, 0.0, 0.0
+
+        sub = self._hh_by_fips.loc[valid]
+        counts = sub[HOUSEHOLD_BRACKET_COLS].sum(axis=0).to_numpy(dtype=np.float64)
+        tot_hh = float(sub["total_households"].sum())
+        agg_inc = float(sub["agg_household_income"].sum())
+
+        c_sum = float(counts.sum())
+        hh_shares = counts / c_sum if c_sum > 0.0 else np.full(counts.size, 1.0 / counts.size)
+
+        bracket_inc = counts * HOUSEHOLD_BRACKET_MIDPOINTS_USD
+        inc_sum = float(bracket_inc.sum())
+        inc_shares = (
+            bracket_inc / inc_sum if inc_sum > 0.0 else hh_shares.copy()
+        )
+
+        w_hh = np.maximum(sub["total_households"].to_numpy(dtype=np.float64), 1.0)
+        med_inc = float(
+            np.average(sub["median_income_approx"].to_numpy(dtype=np.float64), weights=w_hh)
+        )
+        return counts, hh_shares, inc_shares, med_inc, tot_hh, agg_inc
+
+    def _county_calibrated_ratios(
+        self,
+        output_usd: np.ndarray,
+        employment: np.ndarray,
+        labor_income_usd: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Compute county-calibrated direct economic coefficients with empirical-Bayes shrinkage.
+
+        For active sectors with large local output, converges smoothly to county-specific
+        employment/output and labor-income/output ratios. For zero-presence or newly entering
+        sectors (e.g., greenfield plant shocks), falls back cleanly to BEA 2025 national
+        production technology so direct impacts remain well-defined.
+        """
+        nat_jpm = self.nat.jobs_per_million_output
+        nat_lip = self.nat.labor_income_per_output
+        nat_vap = self.nat.va_per_output
+        nat_topi = self.nat.topi_per_output
+
+        # Half-weight at $5M sector output damps small-cell noise while preserving major sectors
+        shrink_w = np.divide(
+            output_usd,
+            output_usd + 5e6,
+            out=np.zeros_like(output_usd),
+            where=output_usd > 0.0,
+        )
+
+        raw_jpm = np.divide(
+            employment,
+            output_usd / 1e6,
+            out=nat_jpm.copy(),
+            where=(output_usd > 0.0) & (employment > 0.0),
+        )
+        clamped_jpm = np.where(
+            nat_jpm > 0.0,
+            np.clip(raw_jpm, 0.35 * nat_jpm, 2.80 * nat_jpm),
+            0.0,
+        )
+        jpm = np.where(
+            (output_usd > 0.0) & (employment > 0.0) & (nat_jpm > 0.0),
+            shrink_w * clamped_jpm + (1.0 - shrink_w) * nat_jpm,
+            nat_jpm,
+        )
+
+        raw_lip = np.divide(
+            labor_income_usd,
+            output_usd,
+            out=nat_lip.copy(),
+            where=(output_usd > 0.0) & (labor_income_usd > 0.0),
+        )
+        clamped_lip = np.where(
+            nat_lip > 0.0,
+            np.clip(raw_lip, 0.35 * nat_lip, np.minimum(0.95, 2.50 * nat_lip)),
+            0.0,
+        )
+        lip = np.where(
+            (output_usd > 0.0) & (labor_income_usd > 0.0) & (nat_lip > 0.0),
+            shrink_w * clamped_lip + (1.0 - shrink_w) * nat_lip,
+            nat_lip,
+        )
+
+        return jpm, lip, nat_vap.copy(), nat_topi.copy()
+
+    def build_regional_io(
+        self,
+        fips_list: list[str],
+        rpc_method: RPCMethod = "gravity",
+        flq_delta: float = 0.25,
+        beta_scale: float = 1.0,
+        emp_perturbation: np.ndarray | None = None,
+    ) -> RegionalModelData:
+        """Construct a complete regionalized 402-sector I-O model for 1+ counties or a state.
+
+        Supports:
+        - Single county (e.g., ``["37183"]`` for Wake County)
+        - Multi-county merged region (e.g., ``["37183", "37063", "37135"]`` Research Triangle)
+        - Statewide aggregate (e.g., ``["37000"]`` for North Carolina)
+
+        Args:
+            fips_list: One or more 5-digit county FIPS codes, or a statewide code ending in ``000``.
+            rpc_method: One of ``"gravity"``, ``"flq"``, ``"aflq"``, ``"slq"``.
+            flq_delta: Flegg size-elasticity exponent ``delta in (0, 1)`` (default ``0.25``).
+            beta_scale: Multiplicative perturbation on gravity decay exponents (for Monte Carlo).
+            emp_perturbation: Optional length-402 non-negative multiplicative perturbation vector
+                applied to regional sector employment/supply (for Monte Carlo uncertainty).
+
+        Returns:
+            ``RegionalModelData`` with ``A_reg``, ``L_type_i``, ``rpc``, county accounts, and
+            SAM household calibration parameters.
+        """
+        if rpc_method not in ("gravity", "flq", "aflq", "slq"):
+            raise ValueError(f"Unsupported rpc_method: {rpc_method!r}")
+
+        req_fips, constituent, region_name, state_abbr, is_statewide = self._resolve_region(
+            fips_list
+        )
+        state_prefix = constituent[0][:2]
+        pre = self._get_state_precomputed(state_prefix)
+        pos_idx = np.array([pre.fips_to_pos[f] for f in constituent], dtype=np.int64)
+
+        # Aggregate macro accounts
+        if is_statewide:
+            m_row = self._macro_by_fips.loc[req_fips[0]]
+            gdp_usd = float(m_row["gdp_2025_k"]) * 1000.0
+            pi_usd = float(m_row["personal_income_2025_k"]) * 1000.0
+            pop = float(m_row["population_2025"])
+            earn_pow_usd = float(m_row["earnings_place_of_work_2025_k"]) * 1000.0
+            social_ins_rate = float(m_row["effective_social_ins_rate"])
+        else:
+            sub_m = self._macro_by_fips.loc[constituent]
+            gdp_usd = float(sub_m["gdp_2025_k"].sum()) * 1000.0
+            pi_usd = float(sub_m["personal_income_2025_k"].sum()) * 1000.0
+            pop = float(sub_m["population_2025"].sum())
+            earn_pow_usd = float(sub_m["earnings_place_of_work_2025_k"].sum()) * 1000.0
+            soc_ins_tot = float(sub_m["social_insurance_2025_k"].sum()) * 1000.0
+            social_ins_rate = soc_ins_tot / earn_pow_usd if earn_pow_usd > 0.0 else 0.12
+
+        # Aggregate 402-sector accounts directly from precomputed county matrices
+        # (Exact additive consistency between counties, multi-county regions, and state!)
+        emp = pre.emp_matrix[pos_idx].sum(axis=0).copy()
+        li = pre.li_matrix[pos_idx].sum(axis=0).copy()
+        output = pre.supply_matrix[pos_idx].sum(axis=0).copy()
+        va = pre.va_matrix[pos_idx].sum(axis=0).copy()
+
+        # Apply optional Monte Carlo perturbation to employment/output supply
+        if emp_perturbation is not None:
+            pert = np.maximum(np.asarray(emp_perturbation, dtype=np.float64), 0.0)
+            if pert.shape != (len(self.nat.codes),):
+                raise ValueError(
+                    f"emp_perturbation must have shape ({len(self.nat.codes)},), got {pert.shape}"
+                )
+            emp = emp * pert
+            li = li * pert
+            output = output * pert
+            va = va * pert
+
+        gross_demand = self._compute_regional_gross_demand(output, gdp_usd=gdp_usd, pi_usd=pi_usd)
+        slq = compute_slq_vector(emp, output, self._nat_emp, self._nat_x_usd)
+
+        # Compute RPC vector according to selected method
+        if rpc_method == "gravity":
+            if emp_perturbation is None:
+                _, _, flows = self._get_state_gravity(state_prefix, beta_scale=beta_scale)
+                reg_flows = flows[np.ix_(pos_idx, pos_idx)]  # (k, k, 402)
+                intra_flows = reg_flows.sum(axis=(0, 1))
+                reg_dem_sum = pre.demand_matrix[pos_idx].sum(axis=0)
+                rpc = np.divide(
+                    intra_flows,
+                    reg_dem_sum,
+                    out=np.zeros_like(intra_flows),
+                    where=reg_dem_sum > 0.0,
+                )
+                rpc = np.clip(rpc, 0.0, 1.0)
+            else:
+                # Re-solve gravity with perturbed county supplies & demands
+                pert_arr = np.maximum(np.asarray(emp_perturbation, dtype=np.float64), 0.0)
+                s_pert = pre.supply_matrix.copy()
+                d_pert = pre.demand_matrix.copy()
+                s_pert[pos_idx] *= pert_arr[None, :]
+                for p in pos_idx:
+                    m_r = self._macro_by_fips.loc[pre.county_fips[p]]
+                    d_pert[p] = self._compute_regional_gross_demand(
+                        s_pert[p],
+                        gdp_usd=float(m_r["gdp_2025_k"]) * 1000.0,
+                        pi_usd=float(m_r["personal_income_2025_k"]) * 1000.0,
+                    )
+                rs_pert = np.maximum(self._nat_x_usd - s_pert.sum(axis=0), 0.0)
+                rd_pert = np.maximum(self._nat_gross_demand_usd - d_pert.sum(axis=0), 0.0)
+                _, flows = compute_state_gravity_trade(
+                    pre.county_fips,
+                    s_pert,
+                    d_pert,
+                    pre.dist_km,
+                    pre.betas,
+                    rs_pert,
+                    rd_pert,
+                    beta_scale=float(beta_scale),
+                )
+                intra_flows = flows[np.ix_(pos_idx, pos_idx)].sum(axis=(0, 1))
+                reg_dem_sum = d_pert[pos_idx].sum(axis=0)
+                rpc = np.divide(
+                    intra_flows,
+                    reg_dem_sum,
+                    out=np.zeros_like(intra_flows),
+                    where=reg_dem_sum > 0.0,
+                )
+                rpc = np.clip(rpc, 0.0, 1.0)
+        else:
+            rpc = compute_rpc_from_lq(
+                rpc_method,
+                slq=slq,
+                reg_supply=output,
+                reg_demand=gross_demand,
+                reg_total_emp=float(emp.sum()),
+                nat_total_emp=float(self._nat_emp.sum()),
+                flq_delta=float(flq_delta),
+            )
+
+        # Build regionalized technical coefficients A_reg = diag(rpc) @ A_dom_nat
+        a_reg = rpc[:, None] * self.nat.A_dom
+        spec_rad = _spectral_radius_nonneg(a_reg)
+        if spec_rad >= 0.999:
+            # Defensive safeguard (mathematically guaranteed < 0.47 because 0 <= rpc <= 1)
+            a_reg = a_reg * (0.98 / spec_rad)
+            spec_rad = _spectral_radius_nonneg(a_reg)
+
+        n = len(self.nat.codes)
+        eye = np.eye(n, dtype=np.float64)
+        l_type_i = np.linalg.solve(eye - a_reg, eye)
+        l_type_i = np.maximum(l_type_i, 0.0)
+
+        jpm, lip, vap, topi_p = self._county_calibrated_ratios(output, emp, li)
+        topi_usd = output * topi_p
+        gos_usd = va - li - topi_usd
+
+        comm_retention = self._commuting_retention_for_region(
+            constituent, is_statewide=is_statewide, state_fips=req_fips[0]
+        )
+        hh_counts, hh_shares, hh_inc_shares, med_inc, tot_hh, agg_hh_inc = (
+            self._household_distribution(constituent)
+        )
+
+        sec_groups = self.nat.sectors_df["sector_group"].astype(str).tolist()
+        sectors_df = pd.DataFrame(
+            {
+                "code": self.nat.codes,
+                "name": self.nat.sectors_df["name"].astype(str).tolist(),
+                "summary_code": self.nat.sectors_df["summary_code"].astype(str).tolist(),
+                "sector_group": sec_groups,
+                "naics2": [SECTOR_GROUP_TO_GDP_NAICS2[g] for g in sec_groups],
+                "employment": emp,
+                "labor_income_usd": li,
+                "output_usd": output,
+                "value_added_usd": va,
+                "topi_usd": topi_usd,
+                "gos_usd": gos_usd,
+                "gross_demand_usd": gross_demand,
+                "slq": slq,
+                "rpc": rpc,
+            }
+        )
+
+        vintages = {
+            "national_io": f"BEA 2017 Benchmark RAS-updated to {self.nat.year}",
+            "county_industry": "BLS QCEW 2025 + Census CBP 2023 LP-unsuppressed",
+            "county_gdp": "BEA CAGDP2 / CAINC1 2025",
+            "commuting": "Census LODES 2024 OD",
+            "households": "Census ACS 5-Year 2024",
+            "geography": "Census 2024 County Gazetteer",
+        }
+
+        return RegionalModelData(
+            fips_list=req_fips,
+            constituent_fips=constituent,
+            region_name=region_name,
+            state_abbr=state_abbr,
+            rpc_method=rpc_method,
+            flq_delta=float(flq_delta),
+            beta_scale=float(beta_scale),
+            codes=list(self.nat.codes),
+            sector_names=self.nat.sectors_df["name"].astype(str).tolist(),
+            sector_groups=sec_groups,
+            sectors_df=sectors_df,
+            rpc=rpc,
+            A_dom_nat=self.nat.A_dom,
+            A_reg=a_reg,
+            L_type_i=l_type_i,
+            spectral_radius=spec_rad,
+            output=output,
+            value_added=va,
+            labor_income=li,
+            employment=emp,
+            gross_demand=gross_demand,
+            jobs_per_million_output=jpm,
+            jobs_per_dollar_output=jpm / 1e6,
+            labor_income_per_output=lip,
+            va_per_output=vap,
+            topi_per_output=topi_p,
+            pce_shares=self._pce_shares.copy(),
+            regional_pce_vector=rpc * self._pce_shares,
+            gdp_usd=gdp_usd,
+            personal_income_usd=pi_usd,
+            population=pop,
+            earnings_place_of_work_usd=earn_pow_usd,
+            effective_social_ins_rate=social_ins_rate,
+            commuting_retention_rate=comm_retention,
+            household_bracket_names=list(HOUSEHOLD_BRACKET_COLS),
+            household_bracket_counts=hh_counts,
+            household_bracket_shares=hh_shares,
+            household_income_shares=hh_inc_shares,
+            median_household_income=med_inc,
+            total_households=tot_hh,
+            agg_household_income_usd=agg_hh_inc,
+            data_vintages=vintages,
+        )
+
+    def build_mrio_trade_shares(
+        self,
+        fips_list: list[str],
+        beta_scale: float = 1.0,
+    ) -> dict[str, Any]:
+        """Build inter-county MRIO commodity trade share tensor ``t_ij^c`` and commuting shares.
+
+        Uses the full-state doubly-constrained gravity trade solution so inter-county
+        supply-chain spillovers are strictly consistent with single-county RPCs and with
+        leakages to external counties / Rest-of-US (RoUS).
+
+        Args:
+            fips_list: Ordered list of 5-digit county FIPS codes (or statewide ``["37000"]``
+                to return all 100 NC counties).
+            beta_scale: Multiplicative perturbation on gravity distance decay exponents.
+
+        Returns:
+            Dictionary with keys:
+            - ``fips_list``: ordered length-``R`` county FIPS list
+            - ``names``: ordered length-``R`` county names
+            - ``codes``: length-402 BEA detail sector codes
+            - ``trade_shares``: ``(R, R, 402)`` array ``t[i, j, c] = T[i, j, c] / D[j, c]``
+              (probability that $1 of commodity ``c`` demanded in county ``j`` is supplied
+              by county ``i``; ``sum_i t[i, j, c] <= 1.0``)
+            - ``trade_flows_usd``: ``(R, R, 402)`` array of gravity dollar trade flows ``T[i, j, c]``
+            - ``rpc_matrix``: ``(R, 402)`` own-county RPCs ``t[i, i, c]``
+            - ``rous_import_shares``: ``(R, 402)`` external import share ``1 - sum_i t[i, j, c]``
+            - ``commuting_shares``: ``(R, R)`` LODES commuting matrix ``c[h, w]`` (share of
+              earnings/workers in workplace county ``w`` living in home county ``h``)
+            - ``beta_scale``: float
+        """
+        _, constituent, _, _, _ = self._resolve_region(fips_list)
+        state_prefix = constituent[0][:2]
+        pre, full_rpc, full_flows = self._get_state_gravity(state_prefix, beta_scale=beta_scale)
+
+        pos_idx = np.array([pre.fips_to_pos[f] for f in constituent], dtype=np.int64)
+        r = pos_idx.size
+        sub_flows = full_flows[np.ix_(pos_idx, pos_idx)]  # (R, R, 402)
+        sub_demand = pre.demand_matrix[pos_idx]  # (R, 402)
+
+        # t[i, j, c] = T[i, j, c] / D[j, c]
+        trade_shares = np.divide(
+            sub_flows,
+            sub_demand[None, :, :],
+            out=np.zeros_like(sub_flows),
+            where=sub_demand[None, :, :] > 0.0,
+        )
+        trade_shares = np.clip(trade_shares, 0.0, 1.0)
+
+        # Normalize any numerical >1.0 column sum back to 1.0
+        col_sums = trade_shares.sum(axis=0)  # (R, 402)
+        over = col_sums > 1.0
+        if np.any(over):
+            trade_shares[:, over] /= col_sums[None, over]
+            col_sums = trade_shares.sum(axis=0)
+
+        rous_import_shares = np.clip(1.0 - col_sums, 0.0, 1.0)
+        rpc_mat = full_rpc[pos_idx].copy()
+
+        # Inter-county LODES commuting matrix c[h, w] (home county h <- workplace county w)
+        comm_shares = np.zeros((r, r), dtype=np.float64)
+        local_pos = {f: i for i, f in enumerate(constituent)}
+        sub_comm = self.county_comm_df[self.county_comm_df["work_fips"].isin(local_pos)]
+        if not sub_comm.empty:
+            earn_w = (
+                sub_comm["jobs_low_wage"].to_numpy(dtype=np.float64) * 10.0
+                + sub_comm["jobs_mid_wage"].to_numpy(dtype=np.float64) * 28.0
+                + sub_comm["jobs_high_wage"].to_numpy(dtype=np.float64) * 85.0
+            )
+            sub_comm_local = sub_comm.assign(earn_weight=earn_w)
+            tot_by_work = (
+                sub_comm_local.groupby("work_fips", sort=False)["earn_weight"].sum().to_dict()
+            )
+            in_sub = sub_comm_local[sub_comm_local["home_fips"].isin(local_pos)]
+            for row in in_sub.itertuples(index=False):
+                w_fips = str(row.work_fips)
+                h_fips = str(row.home_fips)
+                denom = float(tot_by_work.get(w_fips, 0.0))
+                if denom > 0.0:
+                    comm_shares[local_pos[h_fips], local_pos[w_fips]] += (
+                        float(row.earn_weight) / denom
+                    )
+        comm_shares = np.clip(comm_shares, 0.0, 1.0)
+        # Ensure column sums <= 1.0
+        c_col = comm_shares.sum(axis=0)
+        c_over = c_col > 1.0
+        if np.any(c_over):
+            comm_shares[:, c_over] /= c_col[None, c_over]
+
+        return {
+            "fips_list": list(constituent),
+            "names": [pre.county_names[p] for p in pos_idx],
+            "codes": list(self.nat.codes),
+            "trade_shares": trade_shares,
+            "trade_flows_usd": sub_flows,
+            "rpc_matrix": rpc_mat,
+            "rous_import_shares": rous_import_shares,
+            "commuting_shares": comm_shares,
+            "beta_scale": float(beta_scale),
+        }
+
+
+_DEFAULT_REGIONALIZER: Regionalizer | None = None
+
+
+def get_regionalizer() -> Regionalizer:
+    """Return a cached process-wide ``Regionalizer`` instance."""
+    global _DEFAULT_REGIONALIZER
+    if _DEFAULT_REGIONALIZER is None:
+        _DEFAULT_REGIONALIZER = Regionalizer()
+    return _DEFAULT_REGIONALIZER

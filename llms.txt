@@ -1,0 +1,121 @@
+# OpenSAM
+
+> Clean-room open-source US regional Input-Output & Social Accounting Matrix (SAM) engine built exclusively on public federal accounts (BEA 402-sector I-O RAS-updated to 2025, BLS QCEW 2025, Census CBP/LODES8/ACS, US EPA USEEIO v1.3.0). Provides Type I & Type SAM multipliers, Doubly-Constrained Gravity / FLQ / AFLQ / SLQ Regional Purchase Coefficients (RPCs), multi-county MRIO commuting spillovers, federal/state/local fiscal impacts, Scope 1/2/3 CO2e footprints, Structural Path Analysis, Monte Carlo 90% CIs, signed multi-sector composite scenarios, and a zero-dependency MCP 2024-11-05 server.
+
+## Quick Rules for AI Agents
+
+- **Never guess multipliers, BEA 402 industry codes, or 5-digit county FIPS codes.** Resolve industries via `search_bea_sectors` (or `opensam sectors --query ...`) and regions via `list_regions` (or `opensam counties`) before computing shocks.
+- **Always separate CapEx from OpEx.** One-time capital construction (`ai_datacenter_capex`) produces job-years; recurring operations (`ai_datacenter_opex`) produce annual jobs, fiscal revenue, and ongoing CO2e emissions.
+- **Use signed linear superposition for net counterfactuals.** Single-sector `ShockRequest` requires `amount > 0`; route layoffs, plant closures, and AI labor reallocation counterfactuals through `run_composite_scenario` with signed `SectorShockLeg` amounts.
+- **Always cite the RPC method and data vintages.** Gravity RPC accounts for cross-hauling; SLQ is an upper bound that ignores cross-hauling.
+
+## MCP Server Configuration (`.mcp.json`)
+
+Pure-Python MCP 2024-11-05 stdio JSON-RPC 2.0 server (`python -m opensam.ai.mcp_server`, zero external MCP package required). Works with Claude Code, Antigravity (`agy`), Cursor, and Codex:
+
+```json
+{
+  "mcpServers": {
+    "opensam": {
+      "command": "uv",
+      "args": ["run", "--directory", "/path/to/opensam", "python", "-m", "opensam.ai.mcp_server"]
+    }
+  }
+}
+```
+
+### MCP Tools (7)
+
+- `search_bea_sectors` — Deterministic synonym + TF-IDF search over all 402 BEA detail sectors.
+- `list_regions` — List available counties/states with BEA 2025 GDP, personal income, population, and LODES8 commuting retention.
+- `run_economic_impact` — Run full Type I + Type SAM + Fiscal + EPA CO2e + SPA + optional MRIO & Monte Carlo 90% CI shock.
+- `run_composite_scenario` — Run built-in AI-age/policy presets (`ai_datacenter_capex`, `ai_datacenter_opex`, `ai_automation_reallocation`, `triangle_biotech_campus`, `ev_battery_supply_chain`) or custom signed multi-sector scenarios.
+- `parse_natural_language_shock` — Deterministically parse plain English into verified FIPS + top-3 BEA 402 codes with confidence scores + MRIO/RPC/UQ flags.
+- `compare_rpc_methods` — Side-by-side comparison across Doubly-Constrained Gravity, Flegg FLQ, AFLQ, and SLQ.
+- `get_county_audit` — Full BEA 2025 account reconciliation, EFSY LP unsuppression diagnostics, and LODES8 commuting retention for any built FIPS.
+
+### MCP Resources (2)
+
+- `opensam://meta/vintages` — Authoritative federal dataset vintages and national/county reconciliation metrics.
+- `opensam://presets/scenarios` — Verified composite scenario presets with BEA 402 codes and citations.
+
+## CLI Commands
+
+```bash
+# Search 402 BEA detail sectors & list built counties
+uv run opensam sectors --query "biotech"
+uv run opensam counties --state NC
+
+# Run a single-sector regional SAM shock with MRIO spillovers & 90% CI
+uv run opensam shock --fips 37183 --sector 541511 --output 100000000 --rpc gravity --mrio 37063,37135 --uq
+
+# Compare RPC methodologies (Gravity vs FLQ vs AFLQ vs SLQ)
+uv run opensam compare-rpc --fips 37183 --sector 325412 --output 100000000
+
+# Build NC accounts or fetch & build any other US state/counties on demand
+uv run opensam build --state NC
+uv run opensam fetch --state TN --counties 47093
+
+# Run automated 3-gate scientific validation & launch FastAPI Web Studio
+uv run opensam validate --report VALIDATION_REPORT.md
+uv run opensam serve --host 127.0.0.1 --port 8090
+```
+
+## Python SDK Usage
+
+```python
+from opensam.ai import (
+    CompositeScenario,
+    SectorShockLeg,
+    get_scenario_preset,
+    parse_nl_scenario,
+    run_composite_scenario,
+)
+from opensam.schemas import ShockRequest
+from opensam.validation.benchmark import resolve_regional_solver
+
+# 1. Deterministic NL parsing (top-3 verified BEA 402 codes + FIPS + MRIO)
+parsed = parse_nl_scenario("$250M biotech expansion in Durham with Triangle spillovers")
+
+# 2. Single-sector SAM shock
+solver_fn, _ = resolve_regional_solver()
+res = solver_fn(ShockRequest(**parsed["shock_request"]))
+
+# 3. Signed multi-sector AI-age composite scenario (preset or custom)
+ai_reallocation = get_scenario_preset("ai_automation_reallocation")
+net_res = run_composite_scenario(ai_reallocation, solver_fn)
+```
+
+## REST API (FastAPI, default `http://127.0.0.1:8090`)
+
+Start with `uv run opensam serve --host 127.0.0.1 --port 8090` (interactive OpenAPI docs at `/docs`):
+
+- `GET /api/health` — Service health & loaded model metadata
+- `GET /api/sectors` — Search/list 402 BEA detail sectors
+- `GET /api/regions` — List built counties & states with 2025 macro totals
+- `POST /api/shock` — Execute `ShockRequest` and return `ShockResult`
+- `POST /api/compare-rpc` — Compare Gravity, FLQ, AFLQ, and SLQ multipliers
+- `GET /api/audit/{fips}` — County BEA reconciliation, LP unsuppression & LODES8 diagnostics
+
+## Verified Public Federal Data Vintages
+
+- **National I-O Accounts:** BEA 2017 Benchmark Detail Input-Output Tables (After Redefinitions, Producers' Prices, 402 industries) RAS-updated to BEA 2025 Annual Summary Tables (71 industries; 2025 US Gross Output $52.80T, GDP $30.86T; Leontief max identity error < 1e-14).
+- **National Employment & Compensation:** BLS QCEW 2025 Annual Averages (US000, 2022 NAICS) fused with BEA 2025 compensation.
+- **Regional County Macro Accounts:** BEA CAGDP2 2025 (County GDP), BEA CAINC5N 2025 (Personal Income & Earnings by Place of Work), BEA CAEMP25N 2022 (Total & Proprietor Employment).
+- **County Industry Detail & Unsuppression:** BLS QCEW 2025 Annual + Census CBP 2023 unsuppressed via EFSY linear programming (0 bounds violations across 100 NC counties; mean QCEW/CBP reconciliation 99.99%–100.00%).
+- **Commuting & Household Closure:** Census LEHD LODES8 2024 Origin-Destination flows (35,228 NC county OD pairs) + Census ACS 5-Year 2024 household income brackets + Census 2024 National Counties Gazetteer (3,222 US counties).
+- **Carbon / GHG Emissions:** US EPA Supply Chain GHG Emission Factors v1.3.0 (NAICS-2017 mapped to BEA 402 and GDP-deflated to 2025 USD).
+
+## Clean-Room & Citation Policy
+
+- OpenSAM is a 100% clean-room implementation written from public federal statistics and published peer-reviewed regional economics literature (Leontief 1936; Miyazawa 1976; Miller & Blair 2022; Flegg & Tohmo 2013; Isserman & Westervelt 2006 / EFSY LP unsuppression; Doubly-Constrained Gravity trade modeling).
+- Contains zero proprietary data, zero proprietary sector mappings, and zero copied third-party commercial multipliers.
+- When citing OpenSAM outputs in reports, briefs, or agent replies, report: (1) region FIPS & name, (2) BEA 402 sector code(s) & name(s), (3) shock type & signed magnitude, (4) RPC method (`gravity` default), (5) direct / indirect / induced / total breakdown, and (6) primary federal data vintages from `data_vintages`.
+
+## Documentation & Key Files
+
+- [schemas.py](src/opensam/schemas.py): Canonical Pydantic data contracts (`ShockRequest`, `ShockResult`, `FiscalImpact`, `EnvImpact`).
+- [scenarios.py](src/opensam/ai/scenarios.py): Signed linear superposition & verified AI-age scenario presets.
+- [nl_parser.py](src/opensam/ai/nl_parser.py): Deterministic NL-to-BEA/FIPS parser & TF-IDF sector search.
+- [mcp_server.py](src/opensam/ai/mcp_server.py): Pure-Python MCP 2024-11-05 stdio JSON-RPC 2.0 server.
+- [agents/SKILL.md](agents/SKILL.md): Drop-in agent skill instructions for Claude Code, Antigravity, and Codex.

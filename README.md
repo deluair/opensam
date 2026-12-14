@@ -1,0 +1,164 @@
+# OpenSAM
+
+**Clean-Room Open-Source US Regional Input-Output & Social Accounting Matrix (SAM) Engine**
+
+OpenSAM is a transparent, reproducible, MIT-licensed regional economic impact modeling engine for US counties, multi-county metros, and states. Built from scratch on public federal accounts (BEA, BLS, US Census Bureau, and US EPA), it computes Type I and 9-bracket Type SAM multipliers, multi-county MRIO spillovers, 51-jurisdiction federal/state/local fiscal impacts, Scope 1/2/3 CO2e emissions, Defourny–Thorbecke structural supply-chain paths, and Monte Carlo 90% confidence intervals—accessible via Python SDK, CLI, FastAPI Web Studio, REST API, and a zero-dependency Model Context Protocol (MCP) server.
+
+---
+
+## Feature Comparison
+
+| Capability | OpenSAM (MIT) | Commercial Proprietary I-O/SAM Tools | BEA RIMS II | US EPA `stateior` |
+|---|---|---|---|---|
+| **License & Transparency** | MIT open-source; every matrix, LP bound, and equation inspectable | Closed-source, annual seat/state license | Paid tables per region ($275/region); multipliers only | CC0 / Public Domain (R package) |
+| **Sector Granularity** | 402 BEA Detail industries (2017 Benchmark RAS-updated to 2025 Summary) | ~500+ proprietary industry codes | 372 detail / 64 aggregate BEA industries | 71 BEA Summary industries (state-level) |
+| **Geographic Scope** | Any US county, multi-county union, or state (NC prebuilt; any state via `opensam fetch`) | US counties, ZIPs, states | Counties, MSAs, states | 50 US states (no county disaggregation) |
+| **Disclosure Unsuppression** | Explicit EFSY HiGHS Linear Programming on BLS QCEW + Census CBP (0 bounds violations) | Proprietary internal algorithms | BEA internal non-public files | State-level only |
+| **Regionalization (RPC)** | Doubly-Constrained Gravity (default), Flegg FLQ, AFLQ, and SLQ side-by-side | Proprietary gravity / trade-flow model | Location-quotient based | Commodity Flow Survey (state-to-state) |
+| **Household Closure (Type SAM)** | Explicit `411 x 411` SAM with 9 ACS 2024 income brackets, IRS/state tax leakages & LODES8 commuting | 9-bracket SAM with commuting adjustment | Single aggregate household row (Type II) | Open Type I / USEEIO focus |
+| **Multi-County MRIO** | Coupled inter-county supply-chain + LODES8 commuter wage spillovers | Supported (add-on license) | Not supported | Two-region state MRIO |
+| **Uncertainty Quantification** | Suppression-calibrated Monte Carlo 90% CIs (gravity, LP-RPC, MPC) | Point estimates only | Point estimates only | Point estimates |
+| **Supply-Chain Path Tree** | Defourny–Thorbecke (1984) Tier 0–3 Structural Path Analysis (SPA) | Top impacted industries only | Not included | Sector contributions |
+| **Fiscal & Carbon Satellites** | 51-jurisdiction tax model (Federal/State/Local) + US EPA USEEIO v1.3.0 CO2e | Tax module included; environmental add-on | Not included | Deep USEEIO environmental accounts |
+| **AI-Agent & Signed Counterfactuals** | Native MCP 2024-11-05 server, `llms.txt`, deterministic NL parser, signed multi-sector shocks | Web UI / API | Static CSV download | R scripting |
+
+---
+
+## Architecture & Methodology
+
+Full mathematical derivations and reconciliation proofs are documented in [docs/METHODOLOGY.md](docs/METHODOLOGY.md).
+
+1. **National 402-Sector Core (2017 Benchmark -> 2025 RAS)**: Constructs the BEA 2017 Benchmark Detail Make/Use tables (After Redefinitions, Producers' Prices, 402 industries), strips imports using BEA Import Matrices to isolate domestic technical coefficients $A_{\text{dom}}$, and RAS-balances the system to BEA 2025 Annual Summary accounts (US Gross Output `$52.80T`, US GDP `$30.86T`, spectral radius $\rho(A_{\text{dom}}) = 0.4641$, Leontief identity max error $4.77 \times 10^{-15}$).
+2. **EFSY HiGHS Linear Programming Unsuppression**: Fuses BLS QCEW 2025 annual averages with Census CBP 2023 county NAICS hierarchies and solves the Isserman–Westervelt / Eckert–Fort–Schott–Yang (EFSY) minimum-deviation LP via SciPy HiGHS. Across all 100 North Carolina counties: `0` bounds violations, `99.99%` mean QCEW employment reconciliation, `100.00%` mean CBP reconciliation, and `100.00%` county labor-income reconciliation to BEA `CAINC5N` 2025.
+3. **Multi-Method Regionalization (RPCs)**: Estimates Regional Purchase Coefficients via Doubly-Constrained Gravity (default, capturing simultaneous cross-hauling), Flegg Location Quotient (FLQ), Augmented FLQ (AFLQ), and Simple LQ (SLQ), returning all four methods side by side on every shock.
+4. **9-Bracket Closed Social Accounting Matrix (`411 x 411`)**: Closes the 402-industry regional Leontief matrix with 9 Census ACS 5-Year 2024 household income brackets (`<$15k` to `$200k+`), subtracting county-specific BEA `CAINC5N` social insurance plus bracket-specific IRS SOI / state effective income taxes, applying empirical BLS CES / Dynan–Skinner–Zeldes (2004) disposable MPCs (`0.92` down to `0.55`), and scaling industry-to-resident labor income by exact single- or multi-county union Census LEHD LODES8 2024 commuting retention (`35,228` NC county OD pairs).
+5. **Coupled Multi-County MRIO**: Tracks cross-county spillovers into neighboring jurisdictions, cleanly decomposing each partner county's impact into inter-county intermediate supply-chain trade vs. LODES8 commuter household wage spending.
+6. **Structural Path Analysis (SPA)**: Implements Defourny & Thorbecke (1984) exact path extraction across Tiers 0–3 to trace dominant supplier chains driving indirect output.
+7. **Suppression-Calibrated Monte Carlo UQ**: Jointly perturbs gravity distance-decay friction $\beta_c$, county LP-suppression-scaled RPC uncertainty, and household MPCs to report 90% confidence intervals (`P05`, `P50`, `P95`) for multipliers, output, and employment.
+8. **51-Jurisdiction Fiscal Engine**: Computes Federal (personal income, FICA payroll, corporate/TOPI), State (income, sales/excise, other TOPI across all 50 states + DC), and Local (property/local sales) tax revenues grounded in Tax Foundation 2025, BEA `CAINC5N` 2025, and IRS SOI 2024.
+9. **US EPA USEEIO v1.3.0 Carbon Satellite**: Maps NAICS-2017 Supply Chain GHG Emission Factors to BEA 402 sectors (GDP-deflated to 2025 USD) to report Scope 1 direct and Scope 2/3 upstream/induced metric tons of CO2e.
+10. **AI-Native Layer**: Zero-dependency Python MCP 2024-11-05 stdio server (`7` tools, `2` resources), deterministic TF-IDF + synonym NL-to-BEA/FIPS parser (no LLM hallucinations), signed linear superposition for multi-sector/net-counterfactual scenarios (CapEx, OpEx, layoffs, AI labor reallocation), `/llms.txt`, and `agents/SKILL.md`.
+
+---
+
+## Verified Live Research Triangle Benchmarks
+
+All figures below were computed directly by OpenSAM's regional SAM solver against 2025 BEA/QCEW, 2024 LODES8/ACS5, and EPA USEEIO v1.3.0 accounts using Doubly-Constrained Gravity RPCs (seed `20250402`, 80 Monte Carlo draws for 90% CIs).
+
+### Single-Sector & Spatial Monotonicity Benchmarks ($100M Direct Output Shock)
+
+| Scenario (BEA 402 Code) | Study Region (FIPS) | LODES8 Retention | Type I Out | Type SAM Out (90% CI) | Total Output | Total Jobs (Direct -> Total) | Total GDP (VA) | Tax Revenue (Fed/St/Loc) | EPA CO2e (MT) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Custom Software (`541511`)** | Wake County (`37183`) | 50.5% | 1.094x | **1.221x** `[1.175–1.256]` | **$122.10M** | 482.3 -> **595.9** | $100.05M | $27.56M | 8,541 |
+| **Biopharma Mfg (`325412`)** | Durham County (`37063`) | 27.1% | 1.051x | **1.059x** `[1.028–1.087]` | **$105.94M** | 58.0 -> **72.9** | $73.95M | $8.17M | 4,193 |
+| **Biopharma Mfg (`325412`)** | Research Triangle (`37183, 37063, 37135`) | 60.3% | 1.091x | **1.117x** | **$111.71M** | 58.7 -> **90.6** | $77.30M | $8.92M | 4,309 |
+| **Biopharma Mfg (`325412`)** | North Carolina (`37000`) | 95.4% | 1.086x | **1.142x** | **$114.20M** | 89.3 -> **141.9** | $78.98M | $9.11M | 4,547 |
+
+**Key empirical diagnostics from the live runs above:**
+- **Cross-Hauling Bias (Wake Software `541511`, $100M)**: Gravity RPC yields `1.221x` (`$122.10M`, `595.9` jobs) vs. FLQ `1.125x` (`$112.49M`), AFLQ `1.161x` (`$116.13M`), and naive SLQ `1.421x` (`$142.08M`, `683.4` jobs)—SLQ overstates total output by `+$19.98M` (`+16.4%`) because it ignores simultaneous cross-hauling.
+- **Coupled MRIO Commuting & Supply-Chain Spillovers**: A `$100M` Durham Biopharma shock generates `+$5.50M` (`16.3` jobs: `$3.73M` supply chain + `$1.77M` commuter wages) in Wake County and `+$0.38M` (`1.8` jobs) in Orange County. Conversely, a `$100M` Wake Software shock spills `+$3.37M` (`15.4` jobs: `$2.70M` commuter wages + `$0.67M` supply chain) into Durham and `+$0.71M` (`3.7` jobs) into Orange.
+
+### Signed Multi-Sector AI-Era Composite Scenarios (Wake County + Triangle MRIO)
+
+| Composite Preset (`scenario_id`) | Structure | Net Direct Output | Net Total Output | Net Total Jobs | Net GDP (VA) | Net Tax Revenue | EPA CO2e (MT) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **`ai_datacenter_opex`** | $100M/yr: 45% hosting (`518200`), 30% electric power (`221100`), 15% software (`541511`), 10% facilities/security | +$100.00M | **+$123.25M** (`1.233x`) | **+362.3** (`1.415x`) | +$81.96M | +$17.70M | **22,138** (17,173 Scope 1) |
+| **`ai_automation_reallocation`** | `-500` office/admin jobs (`561100`) + `+250` AI/software jobs (`541511`) + `+$40M` systems integration (`541512`) | +$23.10M | **+$23.73M** | **-78.9** | **+$28.84M** | **+$6.99M** | +1,154 |
+
+Notice the structural insight captured by signed superposition: displacing 500 routine administrative roles while adding 250 software/AI roles and `$40M` in enterprise systems integration lowers net county headcount by `-78.9` jobs while increasing net county GDP by `+$28.84M` and tax revenue by `+$6.99M`; meanwhile, `$100M/yr` of AI data center operations produces `2.6x` the annual CO2e footprint (`22,138 MT`) of a `$100M` software shock (`8,541 MT`) due to its 30% grid-electricity leg.
+
+---
+
+## Quickstart
+
+### 1. Install
+
+Requires Python 3.11+ and [`uv`](https://docs.astral.sh/uv/).
+
+```bash
+git clone https://github.com/deluair/opensam.git
+cd opensam
+uv sync
+```
+
+### 2. Build or Fetch Any US State
+
+North Carolina (`NC`, 100 counties + statewide) ships ready to build or run from cached processed Parquet/NPZ accounts. Fetch and build any other US state on demand directly from official BEA, BLS QCEW, and US Census APIs:
+
+```bash
+# Build national 402-sector 2025 I-O core + North Carolina (100 counties)
+uv run opensam build --state NC
+
+# Fetch & build any other US state (e.g., Tennessee with QCEW fusion for Knox County 47093)
+uv run opensam fetch --state TN --counties 47093
+
+# Run the automated 3-gate scientific validation & reconciliation suite
+uv run opensam validate --report VALIDATION_REPORT.md
+```
+
+### 3. Python SDK (3 Lines)
+
+```python
+from opensam import OpenSAM
+
+sam = OpenSAM()
+res = sam.shock("37063", sector="325412", output=100_000_000, mrio=["37183", "37135"], uncertainty=True)
+res_nl = sam.ask("$250M biotech expansion in Durham County with Research Triangle spillovers")
+res_dc = sam.scenario("ai_datacenter_opex")
+```
+
+### 4. Command-Line Interface (CLI)
+
+```bash
+# Search 402 BEA detail sectors & inspect built counties
+uv run opensam sectors --query "biotech"
+uv run opensam counties --state NC
+
+# Run a regional SAM shock with MRIO spillovers and Monte Carlo 90% CI
+uv run opensam shock --fips 37183 --sector 541511 --output 100000000 --rpc gravity --mrio 37063,37135 --uq
+
+# Compare Gravity, FLQ, AFLQ, and SLQ side-by-side
+uv run opensam compare-rpc --fips 37183 --sector 325412 --output 100000000
+```
+
+### 5. Editorial Web Studio & REST API
+
+```bash
+uv run opensam serve --host 127.0.0.1 --port 8090
+```
+
+Open `http://127.0.0.1:8090` for the interactive Web Studio, `http://127.0.0.1:8090/docs` for interactive OpenAPI Swagger documentation, or query the REST endpoints directly:
+
+- `GET /api/v1/health` — Engine status, sector/county counts, and federal data vintages
+- `GET /api/v1/regions` — Region presets and built counties with 2025 BEA GDP & LODES8 retention
+- `GET /api/v1/sectors` — Full 402-industry BEA catalog (`?q=` and `?group=` search filters)
+- `POST /api/v1/shock` — Full Type I + Type SAM + Fiscal + EPA CO2e + SPA + MRIO + 90% CI solve
+- `GET /api/v1/audit/{fips}` — BEA 2025 controls, HiGHS LP unsuppression diagnostics, top LODES8 commuting partners, and 9-bracket ACS5 households
+- `GET /api/v1/scenarios` & `POST /api/v1/scenarios/{scenario_id}` — List and run signed multi-sector AI-era & policy presets
+- `POST /api/v1/nl-shock` — Deterministic NL-to-BEA/FIPS parsing and execution
+- `GET /llms.txt` — Machine-readable AI agent discovery manifest
+
+### 6. AI Agent & MCP Integration
+
+OpenSAM includes a pure-Python MCP 2024-11-05 stdio JSON-RPC 2.0 server (`python -m opensam.ai.mcp_server`, zero extra MCP dependencies) with 7 typed tools and 2 resources. Add to `.mcp.json` for Claude Code, Antigravity (`agy`), Cursor, or Codex:
+
+```json
+{
+  "mcpServers": {
+    "opensam": {
+      "command": "uv",
+      "args": ["run", "--directory", "/path/to/opensam", "python", "-m", "opensam.ai.mcp_server"]
+    }
+  }
+}
+```
+
+AI agents can also ingest [llms.txt](llms.txt) (or `GET /llms.txt`) and [agents/SKILL.md](agents/SKILL.md) for zero-hallucination BEA 402 code lookup, CapEx/OpEx separation rules, and signed counterfactual workflows.
+
+---
+
+## Clean-Room & Licensing Notice
+
+- **License**: Released under the [MIT License](LICENSE).
+- **100% Public Federal Sources**: All accounts, crosswalks, coefficients, and satellite tables are constructed exclusively from public US federal datasets (BEA National & Regional Accounts, BLS QCEW, US Census Bureau CBP / LEHD LODES8 / ACS 5-Year / Gazetteer, Tax Foundation published 2025 tax schedules, and US EPA USEEIO v1.3.0) using published peer-reviewed regional economics methods.
+- **Zero Proprietary Material**: OpenSAM contains no proprietary crosswalks, no proprietary sector schemes, no third-party commercial multipliers, and no restricted microdata.
