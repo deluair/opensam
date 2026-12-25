@@ -43,7 +43,7 @@ from collections.abc import Sequence
 import numpy as np
 from pydantic import BaseModel, Field
 
-from opensam.engine.fiscal import estimate_fiscal_impact
+from opensam.engine.fiscal import estimate_fiscal_impact, state_abbr_from_fips
 from opensam.engine.sam import (
     US_MEDIAN_HOUSEHOLD_INCOME_2024,
     ClosedSAMSystem,
@@ -158,12 +158,14 @@ def _compute_ghosh_forward_linkage(
     n_r = rest_idxs.size
     eye_r = np.eye(n_r, dtype=np.float64)
 
-    # Solve (I_R - B_RR)^T g_R = 1_R so forward_linkage = direct_sales_to_r @ g_R
-    # Equivalent to direct_sales_to_r @ (I_R - B_RR)^(-1) @ 1_R
+    # Solve (I_R - B_RR) g_R = 1_R so g_R = (I_R - B_RR)^(-1) 1_R (row sums of Ghosh inverse)
+    # and forward_linkage = direct_sales_to_r @ g_R = x_S^T B_SR (I_R - B_RR)^(-1) 1_R.
     ones_r = np.ones(n_r, dtype=np.float64)
     try:
-        ghosh_row_sums = np.linalg.solve((eye_r - b_rr).T, ones_r)
+        ghosh_row_sums = np.linalg.solve(eye_r - b_rr, ones_r)
     except np.linalg.LinAlgError:
+        ghosh_row_sums = ones_r
+    if not np.all(np.isfinite(ghosh_row_sums)):
         ghosh_row_sums = ones_r
     ghosh_row_sums = np.maximum(ghosh_row_sums, 1.0)
 
@@ -323,12 +325,20 @@ def compute_contribution_from_sam(
         if model.median_household_income > 0.0
         else 1.0
     )
+    try:
+        fiscal_state_abbr = (
+            model.state_abbr
+            if len(model.state_abbr) == 2 and "/" not in model.state_abbr
+            else state_abbr_from_fips(model.fips_list[0])
+        )
+    except ValueError:
+        fiscal_state_abbr = model.state_abbr.split("/")[0]
     fiscal_impact = estimate_fiscal_impact(
         total_labor_income_usd=total_bd.labor_income,
         total_va_usd=total_bd.value_added,
         total_topi_usd=total_topi_usd,
         total_output_usd=total_bd.output,
-        state_abbr=model.state_abbr,
+        state_abbr=fiscal_state_abbr,
         effective_social_ins_rate=model.effective_social_ins_rate,
         household_spending_usd=induced_hh_spending_usd,
         county_median_income_ratio=med_inc_ratio,

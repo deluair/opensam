@@ -165,6 +165,7 @@ def solve_mrio_spillovers(
     sector_code: str,
     direct_output_usd: float,
     *,
+    sector_shocks: dict[str, float] | None = None,
     beta_scale: float = 1.0,
     county_model_getter: Callable[[str], RegionalModelData] | None = None,
     propensity_getter: Callable[[RegionalModelData], float] | None = None,
@@ -190,8 +191,16 @@ def solve_mrio_spillovers(
         (``via_supply_chain_output``) and LODES8 commuting + household induced flows
         (``via_commuting_output``).
     """
-    if direct_output_usd <= 0.0:
-        return []
+    if sector_shocks is not None:
+        clean_shocks = {
+            str(k).strip(): float(v) for k, v in sector_shocks.items() if float(v) > 0.0
+        }
+        if not clean_shocks:
+            return []
+    else:
+        if direct_output_usd <= 0.0:
+            return []
+        clean_shocks = {str(sector_code).strip(): float(direct_output_usd)}
 
     def _normalize_mrio_fips(raw_list: Sequence[str]) -> list[str]:
         out: list[str] = []
@@ -226,9 +235,10 @@ def solve_mrio_spillovers(
     trade_shares: np.ndarray = mrio_data["trade_shares"]  # (R, R, 402)
     raw_comm: np.ndarray = mrio_data["commuting_shares"]  # (R, R)
 
-    if sector_code not in codes:
-        raise KeyError(f"Unknown BEA detail sector code: {sector_code!r}")
-    sector_idx = codes.index(sector_code)
+    code_to_idx = {c: i for i, c in enumerate(codes)}
+    unknown_codes = [c for c in clean_shocks if c not in code_to_idx]
+    if unknown_codes:
+        raise KeyError(f"Unknown BEA detail sector code: {unknown_codes[0]!r}")
 
     if propensity_getter is None:
         from opensam.engine.sam import compute_9bracket_household_closure
@@ -253,24 +263,26 @@ def solve_mrio_spillovers(
     macro_retentions = np.array([m.commuting_retention_rate for m in county_models], dtype=np.float64)
     comm_mat = _align_commuting_matrix(raw_comm, macro_retentions)
 
-    # Allocate direct output shock across origin county/counties
+    # Allocate direct output shock(s) across origin county/counties
     origin_positions = [i for i, f in enumerate(ordered_fips) if f in origin_set]
     y_blocks = np.zeros((r, n), dtype=np.float64)
-    if len(origin_positions) == 1:
-        y_blocks[origin_positions[0], sector_idx] = float(direct_output_usd)
-    else:
-        sec_weights = np.array(
-            [max(0.0, float(county_models[p].output[sector_idx])) for p in origin_positions],
-            dtype=np.float64,
-        )
-        if float(sec_weights.sum()) <= 0.0:
+    for scode, leg_usd in clean_shocks.items():
+        s_idx = code_to_idx[scode]
+        if len(origin_positions) == 1:
+            y_blocks[origin_positions[0], s_idx] += leg_usd
+        else:
             sec_weights = np.array(
-                [max(1.0, float(county_models[p].gdp_usd)) for p in origin_positions],
+                [max(0.0, float(county_models[p].output[s_idx])) for p in origin_positions],
                 dtype=np.float64,
             )
-        sec_weights /= float(sec_weights.sum())
-        for pos, w in zip(origin_positions, sec_weights, strict=True):
-            y_blocks[pos, sector_idx] = float(direct_output_usd) * float(w)
+            if float(sec_weights.sum()) <= 0.0:
+                sec_weights = np.array(
+                    [max(1.0, float(county_models[p].gdp_usd)) for p in origin_positions],
+                    dtype=np.float64,
+                )
+            sec_weights /= float(sec_weights.sum())
+            for pos, w in zip(origin_positions, sec_weights, strict=True):
+                y_blocks[pos, s_idx] += leg_usd * float(w)
 
     a_dom = regionalizer.nat.A_dom
     pce_shares = county_models[0].pce_shares

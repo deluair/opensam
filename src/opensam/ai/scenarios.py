@@ -22,6 +22,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, field_validator
 
+from opensam.engine.fiscal import state_abbr_from_fips
 from opensam.schemas import (
     CountySpillover,
     EnvImpact,
@@ -598,6 +599,11 @@ def run_composite_scenario(
     n_neg = 0
     n_zero = 0
 
+    try:
+        default_state_abbr = state_abbr_from_fips(scenario.fips[0])
+    except (ValueError, IndexError):
+        default_state_abbr = "NC"
+
     for leg in scenario.legs:
         if leg.amount == 0.0:
             n_zero += 1
@@ -616,7 +622,7 @@ def run_composite_scenario(
                     indirect=_zero_breakdown(),
                     induced=_zero_breakdown(),
                     total=_zero_breakdown(),
-                    fiscal=_zero_fiscal(),
+                    fiscal=_zero_fiscal(state_abbr=default_state_abbr),
                     environment=None,
                 )
             )
@@ -740,7 +746,7 @@ def run_composite_scenario(
         )
 
     if net_fiscal is None:
-        net_fiscal = _zero_fiscal()
+        net_fiscal = _zero_fiscal(state_abbr=default_state_abbr)
 
     net_env: EnvImpact | None = None
     if has_env:

@@ -78,9 +78,9 @@ HOUSEHOLD_BRACKET_COLS: list[str] = [
     "hh_200k_plus",
 ]
 
-# Representative mean household incomes per ACS 9-bracket tier (2024 USD) for income shares
+# Representative mean household incomes per ACS 9-bracket tier (2024 USD) matching sam.py
 HOUSEHOLD_BRACKET_MIDPOINTS_USD = np.array(
-    [10_000.0, 22_500.0, 35_000.0, 45_000.0, 62_500.0, 87_500.0, 122_500.0, 172_500.0, 300_000.0],
+    [9_000.0, 22_500.0, 35_000.0, 45_000.0, 62_500.0, 87_500.0, 125_000.0, 175_000.0, 300_000.0],
     dtype=np.float64,
 )
 
@@ -102,24 +102,47 @@ def _read_parquet(path: Path) -> pd.DataFrame:
         con.close()
 
 
-def _spectral_radius_nonneg(mat: np.ndarray, max_iter: int = 80, tol: float = 1e-8) -> float:
-    """Compute dominant eigenvalue (spectral radius) of a non-negative matrix via power iteration."""
+def _spectral_radius_nonneg(mat: np.ndarray, max_iter: int = 120, tol: float = 1e-10) -> float:
+    """Compute exact spectral radius of a non-negative matrix via shifted power iteration.
+
+    Applying power iteration to ``M_s = alpha * I + M`` (with ``alpha > 0``) eliminates
+    2-periodic / cyclic oscillation on bipartite or periodic non-negative matrices (such
+    as sparse household-industry SAM blocks), because Perron-Frobenius guarantees
+    ``alpha + rho(M)`` is the strictly unique dominant eigenvalue of ``alpha * I + M``.
+    Falls back to exact ``np.linalg.eigvals`` if a nilpotent/defective block prevents
+    rapid eigenvector convergence.
+    """
     n = mat.shape[0]
     if n == 0 or float(mat.max()) <= 0.0:
         return 0.0
+
+    row_inf = float(mat.sum(axis=1).max())
+    if row_inf <= 1e-15:
+        return 0.0
+
+    # Shifted matrix M_s = alpha * I + M guarantees strict eigenvalue gap on periodic graphs
+    alpha = max(0.1, 0.5 * row_inf)
     v = np.full(n, 1.0 / np.sqrt(n), dtype=np.float64)
     lam_prev = 0.0
+    converged = False
     for _ in range(max_iter):
-        w = mat @ v
+        mv = mat @ v
+        w = alpha * v + mv
         norm = float(np.linalg.norm(w))
         if norm <= 1e-15:
             return 0.0
-        v = w / norm
-        lam = float(v @ (mat @ v))
-        if abs(lam - lam_prev) <= tol * max(1.0, abs(lam)):
-            return max(0.0, lam)
+        v_next = w / norm
+        lam = float(v_next @ (mat @ v_next))
+        vec_diff = float(np.linalg.norm(v_next - v))
+        v = v_next
+        if abs(lam - lam_prev) <= tol * max(1.0, abs(lam)) and vec_diff <= tol * 100.0:
+            converged = True
+            break
         lam_prev = lam
-    return max(0.0, lam_prev)
+
+    if converged:
+        return max(0.0, lam)
+    return float(np.max(np.abs(np.linalg.eigvals(mat))))
 
 
 def _expand_naics_range(naics: str) -> list[str]:
@@ -560,10 +583,13 @@ def compute_rpc_from_lq(
     if method == "slq":
         return np.clip(np.minimum(1.0, slq), 0.0, 1.0)
 
+    if not (0.0 <= float(flq_delta) < 1.0):
+        raise ValueError(f"flq_delta must lie in [0.0, 1.0), got {flq_delta}")
+
     if reg_total_emp <= 0.0 or nat_total_emp <= 0.0:
         return np.zeros_like(slq, dtype=np.float64)
 
-    emp_ratio = max(0.0, float(reg_total_emp) / float(nat_total_emp))
+    emp_ratio = min(1.0, max(0.0, float(reg_total_emp) / float(nat_total_emp)))
     lam_star = float(np.log2(1.0 + emp_ratio)) ** float(flq_delta)
 
     # Supply-demand pooling upper bound: region cannot self-supply more than S_i^r / D_i^r
@@ -585,6 +611,61 @@ def compute_rpc_from_lq(
         return np.clip(np.minimum(raw, sd_cap), 0.0, 1.0)
 
     raise ValueError(f"compute_rpc_from_lq does not handle method={method!r}")
+
+
+def compute_flq_matrix(
+    slq: np.ndarray,
+    reg_total_emp: float,
+    nat_total_emp: float,
+    *,
+    flq_delta: float = 0.25,
+    augmented: bool = False,
+) -> np.ndarray:
+    """Compute exact 2D cell-specific Flegg-Webber (1997, 2000) FLQ / AFLQ matrix.
+
+    Implements the classical Cross-Industry Location Quotient formulation:
+    - ``CILQ[i, j] = SLQ[i] / SLQ[j]`` for ``i != j`` (``0`` if ``SLQ[i] == 0``;
+      ``1`` if ``SLQ[j] == 0`` and ``SLQ[i] > 0``).
+    - ``FLQ[i, j] = min(1.0, CILQ[i, j] * lambda*)`` for ``i != j`` and
+      ``FLQ[i, i] = min(1.0, SLQ[i] * lambda*)`` on the diagonal, where
+      ``lambda* = [log2(1 + E^r / E^US)]^delta``.
+    - When ``augmented=True`` (Flegg & Webber 2000 AFLQ), multiplies column ``j``
+      by ``log2(1 + SLQ[j])`` whenever ``SLQ[j] > 1``, capped at ``1.0``.
+
+    Use this alongside OpenSAM's supply-demand-constrained commodity-row RPC
+    estimator (``compute_rpc_from_lq``) for direct methodological comparison with
+    classical cell-level FLQ/AFLQ regionalization.
+    """
+    if not (0.0 <= float(flq_delta) < 1.0):
+        raise ValueError(f"flq_delta must lie in [0.0, 1.0), got {flq_delta}")
+
+    s = np.maximum(np.asarray(slq, dtype=np.float64), 0.0)
+    n = s.size
+    if n == 0 or reg_total_emp <= 0.0 or nat_total_emp <= 0.0:
+        return np.zeros((n, n), dtype=np.float64)
+
+    emp_ratio = min(1.0, max(0.0, float(reg_total_emp) / float(nat_total_emp)))
+    lam_star = float(np.log2(1.0 + emp_ratio)) ** float(flq_delta)
+
+    cilq = np.divide(
+        s[:, None],
+        s[None, :],
+        out=np.zeros((n, n), dtype=np.float64),
+        where=s[None, :] > 0.0,
+    )
+    # When purchasing sector j has zero baseline presence (SLQ_j == 0), fall back to SLQ_i
+    zero_col = s <= 0.0
+    if np.any(zero_col):
+        cilq[:, zero_col] = s[:, None]
+
+    flq_mat = cilq * lam_star
+    np.fill_diagonal(flq_mat, s * lam_star)
+
+    if augmented:
+        col_spec = np.where(s > 1.0, np.log2(1.0 + s), 1.0)
+        flq_mat = flq_mat * col_spec[None, :]
+
+    return np.clip(flq_mat, 0.0, 1.0)
 
 
 @dataclass
@@ -1393,8 +1474,8 @@ class Regionalizer:
             rates = sub_macro["lodes_commute_retention_rate"].to_numpy(dtype=np.float64)
             return float(np.clip(np.average(rates, weights=w), 0.05, 1.0))
 
-        # Weight higher-wage jobs slightly more closely to earnings using LODES wage brackets
-        # (10k low, 28k mid, 85k high proxy matching unsuppress.py earnings retention)
+        # Weight LODES8 earnings bands (SE01 <=$15k/yr -> $10k, SE02 $15k-$40k -> $28k,
+        # SE03 >$40k -> $85k) to approximate earnings-weighted regional retention.
         in_region = sub["home_fips"].isin(fips_set)
         earn_proxy = (
             sub["jobs_low_wage"].to_numpy(dtype=np.float64) * 10.0
@@ -1427,7 +1508,11 @@ class Regionalizer:
         c_sum = float(counts.sum())
         hh_shares = counts / c_sum if c_sum > 0.0 else np.full(counts.size, 1.0 / counts.size)
 
-        bracket_inc = counts * HOUSEHOLD_BRACKET_MIDPOINTS_USD
+        means = HOUSEHOLD_BRACKET_MIDPOINTS_USD.copy()
+        lower8_inc = float(np.dot(counts[:8], means[:8]))
+        if agg_inc > lower8_inc and counts[8] > 0.0:
+            means[8] = float(np.clip((agg_inc - lower8_inc) / float(counts[8]), 210_000.0, 650_000.0))
+        bracket_inc = counts * means
         inc_sum = float(bracket_inc.sum())
         inc_shares = (
             bracket_inc / inc_sum if inc_sum > 0.0 else hh_shares.copy()

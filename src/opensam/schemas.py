@@ -146,10 +146,11 @@ class ShockRequest(BaseModel):
     amount: float = Field(
         ...,
         gt=0,
+        allow_inf_nan=False,
         description="USD for output/labor_income, or job count for employment",
     )
     rpc_method: RPCMethod = "gravity"
-    flq_delta: float = Field(0.25, gt=0.0, lt=1.0)
+    flq_delta: float = Field(0.25, gt=0.0, lt=1.0, allow_inf_nan=False)
     include_mrio: bool = False
     mrio_fips: list[str] = Field(
         default_factory=list,
@@ -162,7 +163,7 @@ class ShockRequest(BaseModel):
     price_basis: PriceBasis = "producer"
     demand_channel: DemandChannel = "auto"
     apply_crowding_out: bool = False
-    unemployment_rate: float = Field(0.038, gt=0.0, lt=0.5)
+    unemployment_rate: float = Field(0.038, gt=0.0, lt=0.5, allow_inf_nan=False)
 
 
 class CountySpillover(BaseModel):

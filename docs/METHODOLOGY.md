@@ -91,9 +91,12 @@ $$\text{RPC}_i^r = \frac{T_{rr}^i}{D_r^i}$$
 Even when a county is a net exporter ($S_r^i > D_r^i$), gravity permits simultaneous imports and exports (cross-hauling), avoiding the upward multiplier bias of classical location quotients.
 
 ### 3.2 Location Quotient Benchmarks (`flq`, `aflq`, `slq`)
-- **Simple Location Quotient (`slq`):** $\text{SLQ}_i^r = (e_i^r / e^r) / (e_i^{\text{US}} / e^{\text{US}})$, with $\text{RPC}_i^r = \min(1, \text{SLQ}_i^r)$. Assumes zero cross-hauling — an empirical upper bound that systematically overstates regional multipliers.
-- **Flegg Location Quotient (`flq`):** Applies Flegg & Webber's (1997, 2000) regional size penalty $\lambda^* = \left[\log_2\!\left(1 + e^r / e^{\text{US}}\right)\right]^\delta$ (default $\delta = 0.25$, user-configurable in `[0.10, 0.45]`): $\text{FLQ}_{ij}^r = \text{CILQ}_{ij}^r \cdot \lambda^*$ (and $\text{SLQ}_i^r \cdot \lambda^*$ on the diagonal), capped at `1.0`.
-- **Augmented FLQ (`aflq`):** Incorporates Flegg & Webber's (2000) specialization adjustment $\log_2(1 + \text{SLQ}_j^r)$ for sectors with $\text{SLQ}_j^r > 1$, recognizing that locally clustered industries attract specialized upstream suppliers.
+- **Simple Location Quotient (`slq`):** $\text{SLQ}_i^r = (e_i^r / e^r) / (e_i^{\text{US}} / e^{\text{US}})$ (using output shares for zero-employment BEA constructs `531HSO` and `4200ID`), with $\text{RPC}_i^r = \min(1, \text{SLQ}_i^r)$. Assumes zero cross-hauling — an empirical upper bound that systematically overstates regional multipliers.
+- **Supply-Constrained Flegg LQ (`flq`):** Applies Flegg, Webber, & Elliott's (1995) regional size penalty $\lambda^* = \left[\log_2\!\left(1 + \min(1,\, e^r / e^{\text{US}})\right)\right]^\delta$ (default $\delta = 0.25$, user-configurable in `(0, 1)`) at the commodity-row level together with the physical supply-demand pool cap $S_i^r / D_i^r$:
+  $$\text{RPC}_i^{\text{FLQ}} = \min\!\left(1,\; \lambda^* \cdot \text{SLQ}_i^r,\; \frac{S_i^r}{D_i^r}\right)$$
+  Using a commodity-row RPC vector guarantees exact consistency between intermediate purchases $\mathbf{A}^{rr} = \widehat{\mathbf{RPC}}^r \mathbf{A}^{\text{dom}}$ and regionalized household consumption $\mathbf{c}_{\text{reg}} = \widehat{\mathbf{RPC}}^r \mathbf{pce}$.
+- **Supply-Constrained Augmented FLQ (`aflq`):** Incorporates Flegg & Webber's (2000) specialization factor $\log_2(1 + \text{SLQ}_i^r)$ for locally specialized commodities ($\text{SLQ}_i^r > 1$), capped by $\min(1, S_i^r / D_i^r)$.
+- **Classical 2D Cell-Specific FLQ / AFLQ Matrix (`compute_flq_matrix`):** For researchers conducting cell-level cross-industry sensitivity checks, `opensam.engine.regionalize.compute_flq_matrix` additionally implements the exact 2D Flegg & Webber (1997, 2000) matrix $\text{FLQ}_{ij}^r = \min(1, \text{CILQ}_{ij}^r \lambda^*)$ for $i \neq j$, $\min(1, \text{SLQ}_i^r \lambda^*)$ on the diagonal, and column specialization $\log_2(1 + \text{SLQ}_j^r)$ for $\text{SLQ}_j^r > 1$ when `augmented=True`.
 
 ---
 
@@ -106,7 +109,11 @@ OpenSAM constructs a **Social Accounting Matrix (SAM)** household closure with t
 2. **LODES8 Live-vs-Work Commuting Retention ($\rho_r$):** Net earnings are multiplied by the empirical residence retention rate $\rho_r = \sum_{k \in r} W_{rk} / \sum_{\forall k} W_{rk}$ computed directly from 2024 LODES8 origin-destination commuter flows (weighted across low/mid/high wage bands). Wages earned by in-commuters leak out of a single-region model — or enter neighboring counties explicitly when MRIO mode is active.
 3. **ACS5 2024 9-Bracket Household Income Distribution:** Retained disposable household income is distributed across the 9 Census ACS 5-Year 2024 income brackets (`<$15k`, `$15k–30k`, `$30k–40k`, `$40k–50k`, `$50k–75k`, `$75k–100k`, `$100k–150k`, `$150k–200k`, `$200k+`), each assigned bracket-specific effective personal tax rates and marginal propensities to consume (MPC — declining monotonically with income per BLS Consumer Expenditure Survey profiles). Resulting consumption demand is allocated across the 402 commodities via domestic PCE shares and regionalized by $\text{RPC}_i^r$.
 
-The closed Type SAM block matrix is solved cleanly via the partitioned inverse (or full $(n+H)\times(n+H)$ SAM inverse):
+The closed Type SAM block matrix $\mathbf{A}_{\text{SAM}} = \begin{bmatrix}\mathbf{A}^{rr} & \mathbf{C}_H \\ \mathbf{V}_H & \mathbf{0}\end{bmatrix}$ is verified for Hawkins-Simon stability ($\rho(\mathbf{A}_{\text{SAM}}) < 1$ via aperiodic shifted power iteration on $\alpha\mathbf{I} + \mathbf{A}_{\text{SAM}}$ with exact eigenvalue fallback) and inverted directly as $\mathbf{M}_{\text{SAM}} = (\mathbf{I} - \mathbf{A}_{\text{SAM}})^{-1}$. Because all 9 brackets share the regionalized PCE commodity vector $\mathbf{c}_{\text{reg}} = \widehat{\mathbf{RPC}}^r\mathbf{pce}$, the $(n+9)\times(n+9)$ inverse is algebraically identical to the exact Miyazawa (1976) / Sherman-Morrison partitioned solve:
+
+$$\mathbf{x}_{\text{total}}^{\text{SAM}} = \mathbf{L}_I\mathbf{y} + \frac{\mathbf{p}^\top (\mathbf{L}_I\mathbf{y})}{1 - \mathbf{p}^\top (\mathbf{L}_I\mathbf{c}_{\text{reg}})}\,(\mathbf{L}_I\mathbf{c}_{\text{reg}}), \qquad \sum_{b=1}^{9} h_b = \tau_{\text{comm}}\,(\mathbf{v}^\top \mathbf{x}_{\text{total}}^{\text{SAM}})$$
+
+yielding exact non-negative decomposition:
 - **Direct effect:** $\Delta \mathbf{x}_{\text{direct}} = \mathbf{y}$
 - **Indirect effect (Type I supply chain):** $\Delta \mathbf{x}_{\text{indirect}} = \bigl((\mathbf{I} - \mathbf{A}^{rr})^{-1} - \mathbf{I}\bigr)\,\mathbf{y}$
 - **Induced effect (Type SAM household loop):** $\Delta \mathbf{x}_{\text{induced}} = \Delta \mathbf{x}_{\text{total}}^{\text{SAM}} - \Delta \mathbf{x}_{\text{direct}} - \Delta \mathbf{x}_{\text{indirect}}$.
@@ -130,19 +137,19 @@ Solving the coupled block system yields county-by-county `CountySpillover` total
 ## 6. Structural Path Analysis (SPA) & Monte Carlo Uncertainty Quantification
 
 ### Defourny-Thorbecke Structural Path Analysis
-To open the Leontief "black box," OpenSAM expands the indirect multiplier series:
+To open the Leontief "black box," OpenSAM extracts exact elementary supply-chain paths from $\mathbf{L} = (\mathbf{I} - \mathbf{A}^{rr})^{-1}$ following Defourny & Thorbecke (1984). For each elementary path $p = (j, \dots, i)$ across Tier 1 ($j \to i$), Tier 2 ($j \to k \to i$), and Tier 3 ($j \to k \to m \to i$), direct path transmission $I_{(j \to i)}^D$ is scaled by the exact Jacobi complementary minor path multiplier:
 
-$$(\mathbf{I} - \mathbf{A}^{rr})^{-1} - \mathbf{I} = \mathbf{A}^{rr} + (\mathbf{A}^{rr})^2 + (\mathbf{A}^{rr})^3 + \cdots$$
+$$M_p = \frac{\det\bigl((\mathbf{I} - \mathbf{A}^{rr})_{\bar{p}}\bigr)}{\det(\mathbf{I} - \mathbf{A}^{rr})} = \det\bigl(\mathbf{L}[p, p]\bigr) \ge 1$$
 
-Each elementary supply-chain path $j \to k$ (Tier 1: $a_{kj}^{rr}\,y_j$), $j \to k \to m$ (Tier 2: $a_{mk}^{rr}\,a_{kj}^{rr}\,y_j$), and $j \to k \to m \to p$ (Tier 3) is extracted, pruned above a materiality threshold, ranked by dollar output transmitted (`output_usd`), and reported with its exact percentage share of total indirect output (`share_of_indirect_pct`).
+where $M_p \ge 1$ holds unconditionally by the Koteljanskii–Fischer inequality for nonsingular M-matrices. Paths are ranked by dollar output transmitted (`output_usd`) and reported with their exact percentage share of total indirect output (`share_of_indirect_pct`).
 
 ### Monte Carlo Uncertainty Quantification
 Point-estimate regional multipliers hide structural estimation variance. When `include_uncertainty=True` (`mc_draws` $\in [20, 500]$), OpenSAM draws correlated perturbations across:
 - Commodity gravity distance-decay parameters $\beta_i$ (reflecting empirical trade-cost dispersion),
 - County-sector employment / RPC uncertainty weighted by pre-LP suppression share, and
-- Commuting retention and household MPC parameters.
+- Household disposable MPC parameters.
 
-Each draw re-solves the regional SAM system, producing empirical 5th, 50th, and 95th percentile (`P05`, `P50`, `P95`) 90% confidence intervals for the Type SAM output multiplier, total output, and total employment.
+Each draw re-solves the regional SAM system via the exact Miyazawa / Sherman-Morrison 2-column solve (preserving multi-sector unmargined vectors when `price_basis="purchaser"`), producing empirical 5th, 50th, and 95th percentile (`P05`, `P50`, `P95`) 90% confidence intervals for the Type SAM output multiplier, total output, and total employment.
 
 ---
 
@@ -182,14 +189,27 @@ To measure an existing industry or multi-sector cluster $S$'s regional economic 
 
 $$\mathbf{z}_S = \mathbf{x}_S, \qquad \mathbf{z}_U = (\mathbf{I}_U - \mathbf{A}_{UU})^{-1}\mathbf{A}_{US}\mathbf{x}_S \ge \mathbf{0}$$
 
-By the Schur-complement identity, this equals $\mathbf{M}_{\text{SAM}}[\mathbf{M}_{SS}^{-1}\mathbf{x}_S;\,\mathbf{0}_U]$, guaranteeing $\mathbf{z}_S = \mathbf{x}_S$ exactly and non-negative backward/induced linkages alongside Ghosh forward extraction linkages $\text{FL}_S = \mathbf{x}_S^\top \mathbf{B}_{SR}(\mathbf{I}_R - \mathbf{B}_{RR})^{-1}\mathbf{1}_R$.
+By the Schur-complement identity, this equals $\mathbf{M}_{\text{SAM}}[\mathbf{M}_{SS}^{-1}\mathbf{x}_S;\,\mathbf{0}_U]$ for any single-sector or multi-sector extraction set $S$, guaranteeing $\mathbf{z}_S = \mathbf{x}_S$ identically and non-negative backward/induced linkages alongside the exact downstream Ghosh forward extraction linkage $\text{FL}_S = \mathbf{d}_{SR}^\top(\mathbf{I}_R - \mathbf{B}_{RR})^{-1}\mathbf{1}_R$ (where $\mathbf{d}_{SR}^\top = \mathbf{x}_S^\top\mathbf{B}_{SR}$ and $(\mathbf{I}_R - \mathbf{B}_{RR})\mathbf{g}_R = \mathbf{1}_R$).
 
 ### 8.3 CGE-Lite Crowding-Out & Multi-Year Lifecycle NPV (`src/opensam/engine/dynamic.py`)
-To bound static fixed-price multipliers in tight regional labor markets (Bartik 2012; Partridge & Rickman 2010), `apply_supply_constraint` computes a closed-form employment displacement factor $\phi \in [0, 0.65]$ from logistic tightness relative to NAIRU ($u$ vs $u^*$), shock absorption against the regional unemployed pool $U_0 = E_0 \cdot u / (1 - u)$, wage elasticity $\sigma$, and capital utilization, with real output dampening $0.88\,\phi$. Multi-year capital projects (`run_lifecycle_scenario`) evaluate annual CapEx/OpEx vector superpositions across horizon $t = 1 \dots N$, separating temporary construction job-years from steady-state permanent jobs and discounting annual flows at $\delta_t = (1 + r)^{-t}$ (OMB Circular A-4 default $r = 3.5\%$).
+To bound static fixed-price multipliers in tight regional labor markets (Bartik 2012; Partridge & Rickman 2010), `apply_supply_constraint` computes a closed-form employment displacement factor $\phi \in [0, 0.65]$ from logistic tightness relative to NAIRU ($u$ vs $u^*$), shock absorption against the regional unemployed pool $U_0 = E_0 \cdot u / (1 - u)$, wage elasticity $\sigma$, and capital utilization, with real output dampening $0.88\,\phi$. Multi-year capital projects (`run_lifecycle_scenario`) evaluate annual CapEx/OpEx vector superpositions across horizon $t = 1 \dots N$, separating temporary construction job-years from steady-state permanent jobs and discounting annual flows at $\delta_t = (1 + r)^{-t}$ (default `3.5%` real; user-configurable to OMB Circular A-4's November 2023 `2.0%` real rate or `3%/7%` sensitivity bounds).
 
 ---
 
-## 9. Known Limitations & Honest Comparison vs. IMPLAN, BEA RIMS II & EPA `stateior`
+## 9. Model Risk Governance & Validation (Federal Reserve SR 26-2 Alignment)
+
+OpenSAM is architected for institutional policy, municipal finance, and research auditability consistent with US interagency supervisory model risk management principles (**Federal Reserve SR 26-2**, issued April 17, 2026, superseding SR 11-7; deterministic quantitative economic models fall squarely inside SR 26-2 scope):
+
+1. **Conceptual Soundness & Glass-Box Equations:** Every structural identity (industry-technology $\mathbf{A}^{\text{dom}} = \mathbf{D}\mathbf{B}^{\text{dom}}$, EFSY HiGHS LP bounds, Sinkhorn doubly-constrained gravity, Miyazawa/closed-SAM closure, HEM Schur complement, Ghosh forward extraction, and Defourny–Thorbecke SPA) is documented and open to line-by-line inspection with zero proprietary adjustments.
+2. **Independent Algebraic & Federal Reconciliation Verification:**
+   - **Offline Quantitative Invariant Suite (`tests/test_quantitative_invariants.py`, `tests/test_core_unit.py`):** Verifies matrix stability, Miyazawa closed-SAM exactness, multi-sector HEM Schur equivalence, Ghosh forward directionality, shifted spectral-radius convergence on periodic/nilpotent graphs, gravity cross-hauling conservation, MRIO decoupled-limit equivalence, margin conservation, and finite-input guards unconditionally on every checkout (`bash scripts/verify.sh`).
+   - **3-Gate Federal Reconciliation Suite (`opensam validate` -> `VALIDATION_REPORT.md`):** Independently audits 16 quantitative checks spanning national I-O identities (Gate 1), county EFSY LP bounds & BEA `CAGDP2`/`CAINC5N` reconciliation (Gate 2), and multiplier bounds, regional scale monotonicity, cross-hauling realism, MRIO conservation, and fiscal/carbon identities (Gate 3).
+3. **Sensitivity & Uncertainty Quantification:** Every shock reports all four RPC estimators (`gravity`, `flq`, `aflq`, `slq`) side by side, supports suppression-calibrated Monte Carlo 90% confidence intervals, and offers CGE-Lite supply-constrained bounds for tight labor markets.
+4. **Provenance & Transparent Limitation Disclosure:** Every result object embeds primary federal dataset vintages (`data_vintages`) alongside explicit disclosure of fixed-price, 2017-detail RAS, and parameter-calibration boundaries below.
+
+---
+
+## 10. Known Limitations & Honest Comparison vs. IMPLAN, BEA RIMS II & EPA `stateior`
 
 ### Modeling Assumptions & Known Limitations
 1. **Fixed Leontief Production & Stylized CGE-Lite:** Base I-O/SAM multipliers assume fixed input proportions and constant relative prices. Enabling `crowding_out=True` adds a stylized closed-form Bartik (2012) / Partridge–Rickman (2010) labor-market and capacity-utilization displacement adjustment rather than a full multi-market price-clearing dynamic CGE model.
@@ -215,12 +235,20 @@ To bound static fixed-price multipliers in tight regional labor markets (Bartik 
 ---
 
 ### Primary References
-- **BEA (2023, 2025):** *Benchmark 2017 & Annual 2025 Input-Output Accounts of the United States (After Redefinitions, Producers' Prices)*; *Regional Economic Accounts (`CAGDP2`, `CAINC5N`, `CAEMP25N`)*.
+- **Bartik, T. J. (2012):** The Future of State and Local Economic Development Policy: What Research Is Needed. *Growth and Change*, 43(4), 545–562.
+- **BEA (2023, 2025):** *Benchmark 2017 & Annual 2025 Input-Output Accounts of the United States (After Redefinitions, Producers' and Purchasers' Prices)*; *Regional Economic Accounts (`CAGDP2`, `CAINC5N`, `CAEMP25N`)*.
+- **Board of Governors of the Federal Reserve System, OCC, & FDIC (April 17, 2026, SR 26-2):** *Supervisory Guidance on Model Risk Management* (superseding SR 11-7).
 - **Defourny, J., & Thorbecke, E. (1984):** Structural Path Analysis and Multiplier Decomposition within a Social Accounting Matrix Framework. *The Economic Journal*, 94(373), 111–136.
+- **Dietzenbacher, E., & van der Linden, J. A. (1997):** Sectoral and Spatial Linkages in the EC Production Structure. *Journal of Regional Science*, 37(2), 235–257.
+- **Dynan, K. E., Skinner, J., & Zeldes, S. P. (2004):** Do the Rich Save More? *Journal of Political Economy*, 112(2), 397–444.
 - **Eckert, F., Fort, T. C., Schott, P. K., & Yang, N. J. (2020):** Imputing Missing Values in the US Census Bureau's County Business Patterns. *NBER Working Paper No. 26632*.
-- **Flegg, A. T., & Webber, C. D. (1997, 2000):** On the Appropriate Use of Location Quotients in Generating Regional Input-Output Tables; Regional Size, Regional Specialization and the FLQ Formula. *Regional Studies*, 31(8) & 34(6).
+- **Flegg, A. T., Webber, C. D., & Elliott, M. V. (1995); Flegg, A. T., & Webber, C. D. (1997, 2000):** On the Appropriate Use of Location Quotients in Generating Regional Input-Output Tables; Regional Size, Regional Specialization and the FLQ Formula. *Regional Studies*, 29(6), 31(8), & 34(6).
 - **Gervais, A., & Jensen, J. B. (2019):** The Tradability of Services: Geographic Concentration and Trade Costs. *Journal of International Economics*, 118, 331–350.
 - **Hillberry, R., & Hummels, D. (2008):** Trade Responses to Geographic Frictions: A Decomposition Using Micro-Data. *European Economic Review*, 52(3), 527–550.
 - **Ingwersen, W., & Li, M. (2024):** *Supply Chain Greenhouse Gas Emission Factors v1.3.0 by NAICS-6*. US Environmental Protection Agency (USEEIO).
 - **Lindall, S., Olson, D., & Alward, G. (2006):** Deriving Multi-Regional Models Using the IMPLAN National Trade Flows Model. *Journal of Regional Analysis & Policy*, 36(1), 76–83.
 - **Miller, R. E., & Blair, P. D. (2022):** *Input-Output Analysis: Foundations and Extensions* (3rd ed.). Cambridge University Press.
+- **Miller, R. E., & Lahr, M. L. (2001):** A Taxonomy of Extractions. In *Regional Science Perspectives in Economic Analysis* (pp. 407–441). Elsevier.
+- **Miyazawa, K. (1976):** *Input-Output Analysis and the Structure of Income Distribution*. Springer-Verlag.
+- **Partridge, M. D., & Rickman, D. S. (2010):** Computable General Equilibrium (CGE) Modelling for Regional Economic Development Analysis. *Regional Studies*, 44(10), 1311–1328.
+- **Watson, P., Cooke, S., Kay, D., Alward, G., & Morales, A. (2015):** A Method for Evaluating the Economic Contribution of a Local Food System. *Journal of Regional Analysis & Policy*, 45(1), 1–11.

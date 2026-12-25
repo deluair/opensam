@@ -32,6 +32,7 @@ Methodology (zero double-counting):
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
@@ -108,6 +109,10 @@ def build_epa_ghg_bea402_table(
     codes not present in EPA's NAICS CSV receive a transparent prefix/functional
     sector mean fallback with ``is_imputed=True``.
     """
+    if not math.isfinite(deflator_2025_vs_2022) or deflator_2025_vs_2022 <= 0.0:
+        raise ValueError(
+            f"deflator_2025_vs_2022 must be finite and positive, got {deflator_2025_vs_2022!r}"
+        )
     if not raw_csv_path.exists():
         raise FileNotFoundError(f"EPA GHG CSV not found at {raw_csv_path}")
     if not national_sectors_path.exists():
@@ -345,8 +350,8 @@ class EnvironmentSatellite:
         self, sector_code: str, direct_output_usd: float
     ) -> float:
         """Exact EPA v1.3.0 cradle-to-gate footprint (metric tons CO2e) of direct demand."""
-        if direct_output_usd < 0.0:
-            raise ValueError("direct_output_usd must be non-negative.")
+        if not math.isfinite(direct_output_usd) or direct_output_usd < 0.0:
+            raise ValueError("direct_output_usd must be finite and non-negative.")
         return (direct_output_usd * self.get_factor(sector_code)) / 1000.0
 
     def estimate_shock_impact(
@@ -358,8 +363,8 @@ class EnvironmentSatellite:
         codes: list[str] | None = None,
     ) -> EnvImpact:
         """Estimate carbon impact for a single-sector shock (plus optional induced vector)."""
-        if direct_output_usd < 0.0:
-            raise ValueError("direct_output_usd must be non-negative.")
+        if not math.isfinite(direct_output_usd) or direct_output_usd < 0.0:
+            raise ValueError("direct_output_usd must be finite and non-negative.")
         x_direct = np.zeros(len(self.codes), dtype=np.float64)
         x_direct[self._lookup_index(sector_code)] = float(direct_output_usd)
         return self.estimate_vector_impact(
@@ -401,8 +406,8 @@ class EnvironmentSatellite:
             raise ValueError(
                 f"x_direct shape {x_dir.shape} does not match expected {m_vec.shape}."
             )
-        if np.any(x_dir < 0.0):
-            raise ValueError("x_direct entries must be non-negative.")
+        if not np.all(np.isfinite(x_dir)) or np.any(x_dir < 0.0):
+            raise ValueError("x_direct entries must be finite and non-negative.")
 
         if x_indirect is not None:
             x_ind = np.asarray(x_indirect, dtype=np.float64)
@@ -410,6 +415,8 @@ class EnvironmentSatellite:
                 raise ValueError(
                     f"x_indirect shape {x_ind.shape} does not match expected {m_vec.shape}."
                 )
+            if not np.all(np.isfinite(x_ind)):
+                raise ValueError("x_indirect entries must be finite.")
 
         if x_induced is not None:
             x_indu = np.asarray(x_induced, dtype=np.float64)
@@ -417,8 +424,8 @@ class EnvironmentSatellite:
                 raise ValueError(
                     f"x_induced shape {x_indu.shape} does not match expected {m_vec.shape}."
                 )
-            if np.any(x_indu < 0.0):
-                raise ValueError("x_induced entries must be non-negative.")
+            if not np.all(np.isfinite(x_indu)) or np.any(x_indu < 0.0):
+                raise ValueError("x_induced entries must be finite and non-negative.")
         else:
             x_indu = np.zeros_like(m_vec)
 

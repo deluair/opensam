@@ -33,6 +33,7 @@ Accounting identities (exact):
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -325,8 +326,10 @@ STATE_FIPS_TO_ABBR: dict[str, str] = {
 
 def state_abbr_from_fips(fips: str) -> str:
     """Resolve a 2-digit state FIPS or 5-digit county FIPS to its USPS abbreviation."""
-    cleaned = str(fips).strip().zfill(5)
-    prefix = cleaned[:2]
+    raw = str(fips).strip()
+    if not raw or not raw.isdigit():
+        raise ValueError(f"Invalid numeric FIPS '{fips}'.")
+    prefix = raw.zfill(2) if len(raw) <= 2 else raw.zfill(5)[:2]
     if prefix not in STATE_FIPS_TO_ABBR:
         raise ValueError(f"Unknown state FIPS prefix '{prefix}' from FIPS '{fips}'.")
     return STATE_FIPS_TO_ABBR[prefix]
@@ -419,6 +422,17 @@ def estimate_fiscal_impact(
     FiscalImpact
         Exact-sum federal, state, local, and grand total tax breakdown.
     """
+    for name, val in (
+        ("total_labor_income_usd", total_labor_income_usd),
+        ("total_va_usd", total_va_usd),
+        ("total_topi_usd", total_topi_usd),
+        ("total_output_usd", total_output_usd),
+        ("effective_social_ins_rate", effective_social_ins_rate),
+        ("household_spending_usd", household_spending_usd),
+        ("county_median_income_ratio", county_median_income_ratio),
+    ):
+        if not math.isfinite(val):
+            raise ValueError(f"{name} must be finite, got {val!r}.")
     if total_labor_income_usd < 0.0:
         raise ValueError("total_labor_income_usd must be non-negative.")
     if total_va_usd < 0.0:
@@ -477,6 +491,8 @@ def estimate_fiscal_impact(
         state_iit_rate = profile.effective_income_rate * (
             clamped_ratio**state_elasticity
         )
+        if profile.statutory_income_top_rate > 0.0:
+            state_iit_rate = min(state_iit_rate, profile.statutory_income_top_rate)
         state_income_tax = total_labor_income_usd * state_iit_rate
 
     taxable_pce_usd = household_spending_usd * profile.taxable_pce_share

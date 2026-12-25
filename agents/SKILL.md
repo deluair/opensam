@@ -68,8 +68,8 @@ Add to `.mcp.json` (zero extra dependencies — pure Python stdlib JSON-RPC 2.0)
 
 | Preset ID | Framing | Region | Horizon / Discount |
 | :--- | :--- | :--- | :--- |
-| `ai_datacenter_10yr` | $500M CapEx buildout -> $100M/yr OpEx | Wake `37183` | 10 yr @ 3.5% (OMB A-4) |
-| `triangle_biomanufacturing_10yr` | $300M biopharma facility -> $250M/yr production | Durham `37063` | 10 yr @ 3.5% (OMB A-4) |
+| `ai_datacenter_10yr` | $500M CapEx buildout -> $100M/yr OpEx | Wake `37183` | 10 yr @ 3.5% real |
+| `triangle_biomanufacturing_10yr` | $300M biopharma facility -> $250M/yr production | Durham `37063` | 10 yr @ 3.5% real |
 
 ### v0.2.0 Capabilities Across All Four Surfaces (SDK, CLI, REST, MCP)
 

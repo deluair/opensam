@@ -1161,7 +1161,8 @@ def parse_nl_scenario(prompt: str) -> dict[str, Any]:
     include_uncertainty = any(_phrase_in_text(t, prompt_lower) for t in _UNCERTAINTY_TRIGGERS)
     price_basis: PriceBasis = (
         "purchaser"
-        if any(_phrase_in_text(t, prompt_lower) for t in _PURCHASER_PRICE_TRIGGERS)
+        if mag["shock_type"] == "output"
+        and any(_phrase_in_text(t, prompt_lower) for t in _PURCHASER_PRICE_TRIGGERS)
         else "producer"
     )
     apply_crowding_out = any(_phrase_in_text(t, prompt_lower) for t in _CROWDING_OUT_TRIGGERS)

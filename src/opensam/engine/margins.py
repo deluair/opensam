@@ -38,7 +38,7 @@ from typing import Any, Literal
 import duckdb
 import openpyxl
 import pandas as pd
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from opensam.ai.scenarios import SectorShockLeg
 from opensam.schemas import NATIONAL_SECTORS_PARQUET, PROCESSED_DIR, RAW_DIR
@@ -175,6 +175,37 @@ class MarginSplit(BaseModel):
             + self.air_share
             + self.pipeline_share
         )
+
+    @model_validator(mode="after")
+    def _validate_accounting_conservation(self) -> MarginSplit:
+        comp_margin = (
+            self.wholesale_share
+            + self.retail_share
+            + self.rail_share
+            + self.truck_share
+            + self.water_share
+            + self.air_share
+            + self.pipeline_share
+        )
+        if not math.isclose(self.producer_share + self.total_margin_share, 1.0, abs_tol=1e-6):
+            raise ValueError(
+                f"MarginSplit({self.code}): producer_share ({self.producer_share:.6f}) + "
+                f"total_margin_share ({self.total_margin_share:.6f}) must equal 1.0."
+            )
+        if not math.isclose(comp_margin, self.total_margin_share, abs_tol=1e-6):
+            raise ValueError(
+                f"MarginSplit({self.code}): component margin sum ({comp_margin:.6f}) must "
+                f"equal total_margin_share ({self.total_margin_share:.6f})."
+            )
+        if self.wholesale_share > 0.0 and not self.wholesale_sector_code:
+            raise ValueError(
+                f"MarginSplit({self.code}): wholesale_sector_code required when wholesale_share > 0."
+            )
+        if self.retail_share > 0.0 and not self.retail_sector_code:
+            raise ValueError(
+                f"MarginSplit({self.code}): retail_sector_code required when retail_share > 0."
+            )
+        return self
 
 
 def _read_parquet(path: Path) -> pd.DataFrame:

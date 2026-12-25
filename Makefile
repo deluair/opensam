@@ -20,10 +20,10 @@ fetch: ## Fetch & build a state (STATE=TN by default)
 	$(UV) opensam fetch --state $(STATE)
 
 test: ## Run the test suite
-	$(UV) pytest -q
+	$(UV) --extra dev pytest -q
 
 lint: ## Lint with ruff
-	$(UV) ruff check src/ tests/
+	$(UV) --extra dev ruff check src/ tests/ scripts/ examples/
 
 validate: ## Run the 3-gate scientific validation suite
 	$(UV) opensam validate --report VALIDATION_REPORT.md

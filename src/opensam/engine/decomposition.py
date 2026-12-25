@@ -352,6 +352,7 @@ def run_monte_carlo_uq(
     direct_output_usd: float,
     eff_consumption_row: np.ndarray,
     *,
+    direct_output_vec: np.ndarray | None = None,
     n_draws: int = 80,
     seed: int = 20250402,
     suppression_shares: dict[str, float] | None = None,
@@ -449,8 +450,19 @@ def run_monte_carlo_uq(
     pce_shares = model.pce_shares
     jpd_base = model.jobs_per_dollar_output
 
-    y_vec = np.zeros(n, dtype=np.float64)
-    y_vec[direct_idx] = direct_output_usd
+    if direct_output_vec is not None:
+        y_vec = np.asarray(direct_output_vec, dtype=np.float64)
+        if y_vec.shape != (n,):
+            raise ValueError(
+                f"direct_output_vec shape {y_vec.shape} does not match sector count ({n},)."
+            )
+        if not np.all(np.isfinite(y_vec)) or np.any(y_vec < 0.0):
+            raise ValueError("direct_output_vec entries must be finite and non-negative.")
+        direct_total_usd = float(y_vec.sum())
+    else:
+        y_vec = np.zeros(n, dtype=np.float64)
+        y_vec[direct_idx] = direct_output_usd
+        direct_total_usd = float(direct_output_usd)
 
     sam_mults = np.empty(n_draws, dtype=np.float64)
     tot_outputs = np.empty(n_draws, dtype=np.float64)
@@ -483,7 +495,7 @@ def run_monte_carlo_uq(
 
         tot_outputs[d] = tot_out
         tot_emps[d] = tot_emp
-        sam_mults[d] = tot_out / direct_output_usd if direct_output_usd > 0.0 else 0.0
+        sam_mults[d] = tot_out / direct_total_usd if direct_total_usd > 0.0 else 0.0
 
     m_p05, m_p50, m_p95 = np.percentile(sam_mults, [5.0, 50.0, 95.0])
     o_p05, o_p95 = np.percentile(tot_outputs, [5.0, 95.0])

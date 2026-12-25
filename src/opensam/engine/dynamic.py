@@ -5,8 +5,8 @@ Implements two core extensions beyond static linear Leontief / IMPLAN modeling:
 1. **Supply-Constrained Labor-Market Crowding-Out (CGE-Lite)**:
    Addresses the primary academic critique of fixed-price Input-Output models
    (infinite, perfectly elastic labor supply) using a closed-form regional
-   CGE-Lite displacement function grounded in Bartik (2012, *Journal of Regional
-   Science*) and Partridge & Rickman (2010, *Journal of Regional Science*).
+   CGE-Lite displacement function grounded in Bartik (2012, *Growth and Change*)
+   and Partridge & Rickman (2010, *Regional Studies*).
    Computes a smooth crowding-out factor ``phi in [0, 0.65]`` driven by:
    - Labor-market tightness relative to NAIRU (``u`` vs ``u*``),
    - Labor demand shock relative to the county's unemployed pool (``dE / U_0``),
@@ -19,7 +19,8 @@ Implements two core extensions beyond static linear Leontief / IMPLAN modeling:
    Operations OpEx) with multiple BEA 402 sectors per year, separating temporary
    construction job-years from permanent ongoing jobs, computing exact yearly
    fiscal and EPA USEEIO v1.3.0 carbon trajectories, discounting to real social
-   NPV (OMB Circular A-4 default ``3.5%``), and computing an optional side-by-side
+   NPV (default ``3.5%`` real; configurable to OMB Circular A-4's ``2.0%`` real
+   rate or ``3%/7%`` sensitivity bounds), and computing an optional side-by-side
    CGE-Lite supply-constrained trajectory.
 """
 
@@ -31,7 +32,7 @@ from typing import Any, Literal
 import numpy as np
 from pydantic import BaseModel, Field, model_validator
 
-from opensam.engine.fiscal import estimate_fiscal_impact
+from opensam.engine.fiscal import estimate_fiscal_impact, state_abbr_from_fips
 from opensam.engine.regionalize import RegionalModelData
 from opensam.engine.sam import (
     US_MEDIAN_HOUSEHOLD_INCOME_2024,
@@ -64,30 +65,35 @@ class CrowdingOutConfig(BaseModel):
         0.038,
         ge=0.005,
         le=0.35,
+        allow_inf_nan=False,
         description="Regional unemployment rate (e.g., 0.038 tight NC metro vs 0.075 slack)",
     )
     nairu: float = Field(
         0.042,
         ge=0.01,
         le=0.15,
+        allow_inf_nan=False,
         description="Non-accelerating inflation rate of unemployment (natural rate benchmark)",
     )
     wage_elasticity_sigma: float = Field(
         0.65,
         ge=0.0,
         le=3.0,
+        allow_inf_nan=False,
         description="Regional labor-demand / wage-displacement elasticity (Bartik 2012)",
     )
     capital_utilization: float = Field(
         0.85,
         ge=0.10,
         le=1.0,
+        allow_inf_nan=False,
         description="Regional industrial capacity utilization rate (Fed G.17 benchmark ~0.80)",
     )
     max_crowding_out: float = Field(
         0.65,
         gt=0.0,
         le=0.85,
+        allow_inf_nan=False,
         description="Upper asymptotic bound on displacement fraction phi (default 0.65)",
     )
 
@@ -340,6 +346,7 @@ class LifecycleSectorShock(BaseModel):
     amount: float = Field(
         ...,
         gt=0.0,
+        allow_inf_nan=False,
         description="Annual direct shock in USD (output/labor_income) or jobs (employment)",
     )
     shock_type: ShockType = "output"
@@ -372,8 +379,10 @@ class LifecyclePhase(BaseModel):
                     f"LifecyclePhase {self.name!r}: annual_weights length "
                     f"({len(self.annual_weights)}) must match phase duration ({span})"
                 )
-            if any(w < 0.0 for w in self.annual_weights):
-                raise ValueError(f"LifecyclePhase {self.name!r}: annual_weights must be >= 0")
+            if any((not math.isfinite(w)) or w < 0.0 for w in self.annual_weights):
+                raise ValueError(
+                    f"LifecyclePhase {self.name!r}: annual_weights must be finite and >= 0"
+                )
         return self
 
 
@@ -385,12 +394,13 @@ class LifecycleRequest(BaseModel):
     fips: list[str] = Field(..., min_length=1)
     phases: list[LifecyclePhase] = Field(..., min_length=1)
     rpc_method: RPCMethod = "gravity"
-    flq_delta: float = Field(0.25, gt=0.0, lt=1.0)
+    flq_delta: float = Field(0.25, gt=0.0, lt=1.0, allow_inf_nan=False)
     discount_rate: float = Field(
         0.035,
         ge=0.0,
         le=0.25,
-        description="Annual real social discount rate for NPV (OMB Circular A-4 default 3.5%)",
+        allow_inf_nan=False,
+        description="Annual real social discount rate for NPV (default 3.5% real; configurable for OMB Circular A-4 sensitivity)",
     )
     include_supply_constraint: bool = True
     crowding_out_config: CrowdingOutConfig = Field(default_factory=CrowdingOutConfig)
@@ -667,12 +677,20 @@ def run_lifecycle_scenario(
         # Fiscal revenues for year t
         total_topi_usd = float(np.dot(x_total, model.topi_per_output))
         induced_hh_spending_usd = float(np.dot(hh.gross_pce_propensity, h_sam))
+        try:
+            fiscal_state_abbr = (
+                model.state_abbr
+                if len(model.state_abbr) == 2 and "/" not in model.state_abbr
+                else state_abbr_from_fips(model.fips_list[0])
+            )
+        except ValueError:
+            fiscal_state_abbr = model.state_abbr.split("/")[0]
         fiscal_t = estimate_fiscal_impact(
             total_labor_income_usd=total_bd.labor_income,
             total_va_usd=total_bd.value_added,
             total_topi_usd=total_topi_usd,
             total_output_usd=total_bd.output,
-            state_abbr=model.state_abbr,
+            state_abbr=fiscal_state_abbr,
             effective_social_ins_rate=model.effective_social_ins_rate,
             household_spending_usd=induced_hh_spending_usd,
             county_median_income_ratio=med_inc_ratio,
@@ -788,7 +806,15 @@ def run_lifecycle_scenario(
     steady_perm_jobs = (
         float(sum(opex_perm_jobs) / len(opex_perm_jobs)) if opex_perm_jobs else 0.0
     )
-    cumulative_fiscal = _sum_fiscal_impacts(fiscal_list, model.state_abbr)
+    try:
+        cum_state_abbr = (
+            model.state_abbr
+            if len(model.state_abbr) == 2 and "/" not in model.state_abbr
+            else state_abbr_from_fips(model.fips_list[0])
+        )
+    except ValueError:
+        cum_state_abbr = model.state_abbr.split("/")[0]
+    cumulative_fiscal = _sum_fiscal_impacts(fiscal_list, cum_state_abbr)
 
     vintages = dict(model.data_vintages)
     vintages["fiscal"] = "Tax Foundation 2025 + BEA CAINC5N 2025 + IRS SOI 2024"

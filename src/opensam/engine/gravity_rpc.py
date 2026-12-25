@@ -136,7 +136,7 @@ def _single_sector_beta(code: str, sector_group: str) -> float:
         return 2.20
     if grp == "Utilities" or c.startswith("22"):
         return 2.30
-    if grp == "Retail Trade" or c.startswith(("44", "45", "4A")):
+    if grp == "Retail Trade" or c.startswith(("44", "45", "4A", "4B")):
         return 2.15
     if grp == "Accommodation and Food Services" or c.startswith("72"):
         return 1.85 if c.startswith("721") else 2.35
@@ -178,15 +178,7 @@ def _single_sector_beta(code: str, sector_group: str) -> float:
         return 0.85
     if grp == "Mining" or c.startswith("21"):
         return 0.95 if c.startswith("2123") else 0.78  # Aggregates heavier than oil/gas/metals
-    if grp == "Nondurable Goods Manufacturing" or c.startswith(("31", "32")):
-        if c.startswith("327"):
-            return 0.95  # Cement, ready-mix concrete, stone/clay
-        if c.startswith(("311", "312")):
-            return 0.85  # Food & beverage (perishable / bulky)
-        if c.startswith(("325", "315", "316")):
-            return 0.60  # Pharmaceuticals, chemicals, apparel (high value-to-weight)
-        return 0.72
-    if grp == "Durable Goods Manufacturing" or c.startswith("33"):
+    if grp == "Durable Goods Manufacturing" or c.startswith(("321", "327", "33")):
         if c.startswith("327"):
             return 0.95  # Nonmetallic mineral products (concrete/brick)
         if c.startswith(("334", "335", "336", "339")):
@@ -194,6 +186,12 @@ def _single_sector_beta(code: str, sector_group: str) -> float:
         if c.startswith(("321", "331", "332")):
             return 0.75  # Wood, primary/fabricated metals
         return 0.65
+    if grp == "Nondurable Goods Manufacturing" or c.startswith(("31", "32")):
+        if c.startswith(("311", "312")):
+            return 0.85  # Food & beverage (perishable / bulky)
+        if c.startswith(("325", "315", "316")):
+            return 0.60  # Pharmaceuticals, chemicals, apparel (high value-to-weight)
+        return 0.72
 
     # Defensive fallback (should not trigger for any of the 402 BEA codes)
     return 1.25
@@ -334,8 +332,12 @@ def solve_doubly_constrained_gravity(
             f"Shape mismatch: supply={supply_arr.shape}, demand={demand_arr.shape}, "
             f"dist_km={dist_arr.shape}"
         )
-    if beta <= 0.0:
-        raise ValueError(f"Distance decay beta must be positive, got {beta}")
+    if not math.isfinite(beta) or beta <= 0.0:
+        raise ValueError(f"Distance decay beta must be finite and positive, got {beta}")
+    if not np.all(np.isfinite(dist_arr)) or np.any(dist_arr <= 0.0):
+        raise ValueError("Distance matrix dist_km must be finite and strictly positive.")
+    if not np.all(np.isfinite(supply_arr)) or not np.all(np.isfinite(demand_arr)):
+        raise ValueError("Supply and demand vectors must be finite.")
 
     s_ext, d_ext = _balance_rous_marginals(supply_arr, demand_arr, rous_supply, rous_demand)
     total_mass = float(s_ext.sum())
@@ -482,8 +484,12 @@ def compute_state_gravity_trade(
             "Dimension mismatch in compute_state_gravity_trade: "
             f"R={r}, N={n_sectors}, S={s_mat.shape}, D={d_mat.shape}, dist={dist_km.shape}"
         )
-    if np.any(beta_vec <= 0.0):
-        raise ValueError("All scaled beta values must be strictly positive.")
+    if not np.all(np.isfinite(beta_vec)) or np.any(beta_vec <= 0.0):
+        raise ValueError("All scaled beta values must be finite and strictly positive.")
+    if not np.all(np.isfinite(dist_km)) or np.any(dist_km <= 0.0):
+        raise ValueError("Distance matrix dist_km must be finite and strictly positive.")
+    if not np.all(np.isfinite(s_mat)) or not np.all(np.isfinite(d_mat)):
+        raise ValueError("Supply and demand matrices must be finite.")
 
     # Build balanced (N, R+1) supply and demand marginals
     s_ext = np.empty((n_sectors, r + 1), dtype=np.float64)

@@ -60,7 +60,7 @@ Run exact Hypothetical Extraction Method (HEM) / Modified-SAM industry contribut
 
 ### 1.2b `lifecycle(preset_or_request, apply_crowding_out=None, *, fips=None, rpc_method=None, discount_rate=None, unemployment_rate=None, include_environment=None) -> LifecycleResult`
 
-Simulate a multi-year CapEx → OpEx capital project lifecycle with real social NPV (OMB Circular A-4 default `3.5%`) and optional CGE-Lite supply constraints. Built-in presets: `ai_datacenter_10yr`, `triangle_biomanufacturing_10yr`.
+Simulate a multi-year CapEx → OpEx capital project lifecycle with real social NPV (default `3.5%` real; configurable to OMB Circular A-4 `2.0%` or `3%/7%` sensitivity bounds) and optional CGE-Lite supply constraints. Built-in presets: `ai_datacenter_10yr`, `triangle_biomanufacturing_10yr`.
 
 ### 1.2c `margin_split(sector_code, demand_channel="auto") -> MarginSplit`
 

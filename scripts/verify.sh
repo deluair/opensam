@@ -17,7 +17,7 @@ cd "$ROOT_DIR"
 step() { printf '\n==> %s\n' "$*"; }
 
 step "1/5 ruff lint (src/, tests/, scripts/, examples/)"
-uv run ruff check src/ tests/ scripts/ examples/
+uv run --extra dev ruff check src/ tests/ scripts/ examples/
 
 step "2/5 node syntax check (web/app.js)"
 if command -v node >/dev/null 2>&1; then
@@ -28,7 +28,7 @@ else
 fi
 
 step "3/5 pytest"
-uv run pytest -q
+uv run --extra dev pytest -q
 
 step "4/5 scientific validation suite"
 if [ -f "data/processed/national_io_2025.npz" ] && [ -f "data/processed/county_macro_nc_2025.parquet" ]; then

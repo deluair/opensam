@@ -179,10 +179,19 @@ def compute_9bracket_household_closure(model: RegionalModelData) -> HouseholdClo
 
     # Bracket-specific effective tax & social insurance leakages
     soc_ins = float(np.clip(model.effective_social_ins_rate, 0.0, 0.30))
+    primary_abbr = model.state_abbr.split("/")[0].strip()
+    if len(primary_abbr) != 2 and model.fips_list:
+        try:
+            primary_abbr = state_abbr_from_fips(model.fips_list[0])
+        except ValueError:
+            primary_abbr = "NC"
     try:
-        state_profile = get_state_tax_profile(model.state_abbr)
+        state_profile = get_state_tax_profile(primary_abbr)
     except ValueError:
-        state_profile = get_state_tax_profile("NC")
+        try:
+            state_profile = get_state_tax_profile(state_abbr_from_fips(model.fips_list[0]))
+        except (ValueError, IndexError):
+            state_profile = get_state_tax_profile("NC")
 
     if state_profile.effective_income_rate <= 0.0:
         state_iit = np.zeros(len(ACS_BRACKET_LABELS), dtype=np.float64)
@@ -539,46 +548,29 @@ class RegionalSAMEngine:
         mrio_fips: list[str],
         margin_legs: list[tuple[str, float, str]],
     ) -> list[CountySpillover]:
-        """Superpose coupled MRIO spillovers across producer + trade/freight margin legs."""
-        acc: dict[str, dict[str, Any]] = {}
-        order: list[str] = []
+        """Solve coupled MRIO spillovers for producer + trade/freight margin legs in one pass."""
+        sector_shocks: dict[str, float] = {}
         for leg_code, leg_usd, _ in margin_legs:
-            if leg_usd <= 0.0:
-                continue
-            leg_spills = solve_mrio_spillovers(
-                self.regionalizer,
-                origin_fips=model.fips_list,
-                mrio_fips=mrio_fips,
-                sector_code=leg_code,
-                direct_output_usd=float(leg_usd),
-                beta_scale=model.beta_scale,
-                county_model_getter=lambda f: self.get_closed_sam([f], rpc_method="gravity").model,
-                propensity_getter=lambda m_c: compute_9bracket_household_closure(
-                    m_c
-                ).weighted_gross_pce_propensity,
-            )
-            for sp in leg_spills:
-                if sp.fips not in acc:
-                    order.append(sp.fips)
-                    acc[sp.fips] = {
-                        "fips": sp.fips,
-                        "name": sp.name,
-                        "is_origin": sp.is_origin,
-                        "output": 0.0,
-                        "employment": 0.0,
-                        "labor_income": 0.0,
-                        "value_added": 0.0,
-                        "via_supply_chain_output": 0.0,
-                        "via_commuting_output": 0.0,
-                    }
-                rec = acc[sp.fips]
-                rec["output"] += sp.output
-                rec["employment"] += sp.employment
-                rec["labor_income"] += sp.labor_income
-                rec["value_added"] += sp.value_added
-                rec["via_supply_chain_output"] += sp.via_supply_chain_output
-                rec["via_commuting_output"] += sp.via_commuting_output
-        return [CountySpillover(**acc[f]) for f in order]
+            if leg_usd > 0.0:
+                sector_shocks[leg_code] = sector_shocks.get(leg_code, 0.0) + float(leg_usd)
+        if not sector_shocks:
+            return []
+        primary_code = next(iter(sector_shocks))
+        return solve_mrio_spillovers(
+            self.regionalizer,
+            origin_fips=model.fips_list,
+            mrio_fips=mrio_fips,
+            sector_code=primary_code,
+            direct_output_usd=float(sum(sector_shocks.values())),
+            sector_shocks=sector_shocks,
+            beta_scale=model.beta_scale,
+            county_model_getter=lambda f: self.get_closed_sam(
+                [f], rpc_method="gravity", beta_scale=model.beta_scale
+            ).model,
+            propensity_getter=lambda m_c: compute_9bracket_household_closure(
+                m_c
+            ).weighted_gross_pce_propensity,
+        )
 
     def solve_shock(self, request: ShockRequest, *, top_n: int = 15) -> ShockResult:
         """Solve a complete regional 9-bracket SAM economic impact shock."""
@@ -595,6 +587,12 @@ class RegionalSAMEngine:
         margin_applied: dict[str, Any] | None = None
         margin_legs: list[tuple[str, float, str]] = []
         is_margined = False
+
+        if request.price_basis == "purchaser" and request.shock_type != "output":
+            raise ValueError(
+                "price_basis='purchaser' is only valid for shock_type='output' expenditure shocks; "
+                "employment and labor_income shocks are inherently producer-basis."
+            )
 
         if request.price_basis == "purchaser" and request.shock_type == "output":
             split = get_margin_split(
@@ -747,6 +745,7 @@ class RegionalSAMEngine:
                 direct_idx=idx,
                 direct_output_usd=direct_output_usd,
                 eff_consumption_row=hh.eff_consumption_row,
+                direct_output_vec=x_direct if is_margined else None,
                 n_draws=request.mc_draws,
                 suppression_shares=self._get_suppression_shares(model.constituent_fips),
             )
@@ -767,7 +766,9 @@ class RegionalSAMEngine:
                 sector_code=request.sector_code,
                 direct_output_usd=direct_output_usd,
                 beta_scale=model.beta_scale,
-                county_model_getter=lambda f: self.get_closed_sam([f], rpc_method="gravity").model,
+                county_model_getter=lambda f: self.get_closed_sam(
+                    [f], rpc_method="gravity", beta_scale=model.beta_scale
+                ).model,
                 propensity_getter=lambda m_c: compute_9bracket_household_closure(
                     m_c
                 ).weighted_gross_pce_propensity,

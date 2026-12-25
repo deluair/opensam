@@ -361,7 +361,8 @@ def parse_detail_2017() -> dict[str, Any]:
     U_dom = np.maximum(U - M, 0.0)
     B_dom = np.divide(U_dom, x[None, :], out=np.zeros_like(U_dom), where=x[None, :] > 0.0)
     A_dom = D @ B_dom
-    L_dom = np.linalg.inv(np.eye(n_ind) - A_dom)
+    eye = np.eye(n_ind, dtype=np.float64)
+    L_dom = np.linalg.solve(eye - A_dom, eye)
 
     pce_ind = np.maximum(D @ pce_comm_dom, 0.0)
     fd_dom = (np.eye(n_ind) - A_dom) @ x
@@ -510,9 +511,18 @@ def _ras_balance(
     r_t = np.maximum(row_targets.astype(np.float64), 0.0)
     c_t = np.maximum(col_targets.astype(np.float64), 0.0)
 
-    # Zero out rows/cols with zero target or empty support
-    r_t = np.where(Z.sum(axis=1) > 0.0, r_t, 0.0)
-    c_t = np.where(Z.sum(axis=0) > 0.0, c_t, 0.0)
+    # Iteratively prune rows/cols whose target or matrix support is zero so mass
+    # conservation holds strictly on the active support before biproportional scaling.
+    while True:
+        zero_r = (r_t <= 0.0) | (Z.sum(axis=1) <= 0.0)
+        zero_c = (c_t <= 0.0) | (Z.sum(axis=0) <= 0.0)
+        prev_nnz = int(np.count_nonzero(Z))
+        Z[zero_r, :] = 0.0
+        Z[:, zero_c] = 0.0
+        r_t = np.where(zero_r, 0.0, r_t)
+        c_t = np.where(zero_c, 0.0, c_t)
+        if int(np.count_nonzero(Z)) == prev_nnz:
+            break
     if r_t.sum() > 0.0 and c_t.sum() > 0.0:
         r_t = r_t * (c_t.sum() / r_t.sum())
 
@@ -677,7 +687,8 @@ def build_ras_2025(
 
     B_dom25 = np.divide(U_dom25, x25[None, :], out=np.zeros_like(U_dom25), where=x25[None, :] > 0.0)
     A_dom25 = D25 @ B_dom25
-    L_dom25 = np.linalg.inv(np.eye(n) - A_dom25)
+    eye25 = np.eye(n, dtype=np.float64)
+    L_dom25 = np.linalg.solve(eye25 - A_dom25, eye25)
 
     # Update commodity-level domestic PCE using parent Summary commodity PCE growth
     pce_comm17 = detail17["pce_comm_dom"]

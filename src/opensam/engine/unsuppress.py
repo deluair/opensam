@@ -218,11 +218,13 @@ def solve_efsy_hierarchy_lp(
 
     idx_of = {nid: i for i, nid in enumerate(node_ids)}
     free_indices = [i for i, nid in enumerate(node_ids) if not nodes[nid].get("is_fixed", False)]
-    parent_eqs = [
-        (p, [c for c in cs if c in idx_of])
-        for p, cs in children_map.items()
-        if p in idx_of and any(c in idx_of for c in cs)
-    ]
+    parent_eqs = []
+    for p, cs in children_map.items():
+        if p not in idx_of:
+            continue
+        unique_children = list(dict.fromkeys(c for c in cs if c in idx_of and c != p))
+        if unique_children:
+            parent_eqs.append((p, unique_children))
 
     n_free = len(free_indices)
     n_eq_hier = len(parent_eqs)
@@ -552,8 +554,8 @@ def unsuppress_cbp_county(
         rem_w = max(0.0, root_wages - discl_w)
         if sup_mask.any() and sup_w > 0 and rem_w > 0:
             cells_df.loc[sup_mask, "wages_usd"] *= rem_w / sup_w
-        elif not sup_mask.any() and discl_w > 0:
-            cells_df["wages_usd"] *= root_wages / discl_w
+        elif (not sup_mask.any() or rem_w == 0.0) and (discl_w + sup_w) > 0:
+            cells_df["wages_usd"] *= root_wages / (discl_w + sup_w)
 
     discl_emp_before = float(cells_df.loc[~cells_df["was_suppressed"], "employment"].sum()) if not cells_df.empty else 0.0
     solved_emp_after = float(cells_df["employment"].sum()) if not cells_df.empty else 0.0

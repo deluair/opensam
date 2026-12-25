@@ -222,7 +222,7 @@ class ContributionRequest(BaseModel):
         description="One or more BEA 402 detail industry codes to extract.",
     )
     rpc_method: RPCMethod = "gravity"
-    flq_delta: float = Field(default=0.25, gt=0.0, lt=1.0)
+    flq_delta: float = Field(default=0.25, gt=0.0, lt=1.0, allow_inf_nan=False)
     include_environment: bool = True
     top_n: int = Field(default=15, ge=1, le=100)
 
@@ -250,7 +250,8 @@ class LifecycleRunRequest(BaseModel):
         default=0.035,
         ge=0.0,
         le=0.25,
-        description="Annual real social discount rate for NPV (OMB Circular A-4 default 3.5%).",
+        allow_inf_nan=False,
+        description="Annual real social discount rate for NPV (default 3.5% real).",
     )
     apply_crowding_out: bool = Field(
         default=True,
@@ -260,6 +261,7 @@ class LifecycleRunRequest(BaseModel):
         default=0.038,
         ge=0.005,
         le=0.35,
+        allow_inf_nan=False,
         description="Regional unemployment rate for CGE-Lite crowding-out (default 3.8%).",
     )
     include_environment: bool | None = Field(

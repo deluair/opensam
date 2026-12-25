@@ -2,7 +2,7 @@
 
 **Clean-Room Open-Source US Regional Input-Output & Social Accounting Matrix (SAM) Engine**
 
-OpenSAM is a transparent, reproducible, MIT-licensed regional economic impact modeling engine for US counties, multi-county metros, and states. Built from scratch on public federal accounts (BEA, BLS, US Census Bureau, and US EPA), it computes Type I and 9-bracket Type SAM multipliers, multi-county MRIO spillovers, 51-jurisdiction federal/state/local fiscal impacts, Scope 1/2/3 CO2e emissions, Defourny–Thorbecke structural supply-chain paths, and Monte Carlo 90% confidence intervals, plus BEA 2017 purchaser-to-producer price margining, Hypothetical Extraction Method (HEM) industry contribution, and multi-year lifecycle NPV with CGE-Lite labor-market crowding-out—accessible via Python SDK, CLI, FastAPI Web Studio, REST API, and a zero-dependency Model Context Protocol (MCP) server.
+OpenSAM is a reproducible, MIT-licensed regional economic impact modeling engine for US counties, multi-county metros, and states built exclusively from primary public federal accounts (BEA, BLS, US Census Bureau, and US EPA). Every accounting identity, LP bound, gravity flow, and tax schedule is open to inspection and verified against automated reconciliation and model-risk validation gates aligned with **Federal Reserve SR 26-2** principles. It computes Type I and 9-bracket Type SAM multipliers, multi-county MRIO spillovers, 51-jurisdiction federal/state/local fiscal impacts, Scope 1/2/3 CO2e emissions, Defourny–Thorbecke structural supply-chain paths, suppression-calibrated Monte Carlo 90% confidence intervals, BEA 2017 purchaser-to-producer price margining, Hypothetical Extraction Method (HEM) industry contribution, and multi-year lifecycle NPV with CGE-Lite labor-market crowding-out—accessible via Python SDK, CLI, FastAPI Web Studio, REST API, and a zero-dependency MCP server.
 
 ---
 
@@ -102,7 +102,7 @@ TN and TX have `$0.00` state income tax (no state IIT); NY, CA, and DC carry the
 
 - **BEA 2017 Purchaser-to-Producer Margining** (`price_basis='purchaser'`): Unmargins retail/delivered expenditures into factory-gate producer plus wholesale, retail, and freight legs. On a `$100M` Wake shock, Pharma `325412` splits **45.45% producer / 14.09% wholesale / 38.34% retail / 2.13% freight**, yielding **377.9** total jobs vs **88.9** producer-price jobs.
 - **Hypothetical Extraction Method (HEM) Industry Contribution** (`sam.contribution`): Exact zero-double-counting industry contribution (Dietzenbacher & van der Linden 1997; Miller & Lahr 2001). Durham Life Sciences (`325412`+`325414`+`541700`) = **29.19%** of Durham GDP; Durham Pharma `325412` = **11.54%**.
-- **Multi-Year Project Lifecycle NPV** (`sam.lifecycle`): `ai_datacenter_10yr` (Wake NC) = **$1.57B cumulative / $1.34B NPV** output @ 3.5% (OMB Circular A-4), **1,361 peak CapEx job-years/yr** → **245 permanent OpEx jobs**, **227,770 MT CO2e**.
+- **Multi-Year Project Lifecycle NPV** (`sam.lifecycle`): `ai_datacenter_10yr` (Wake NC) = **$1.57B cumulative / $1.34B NPV** output at `3.5%` real (configurable to OMB Circular A-4's `2.0%` real rate or `3%/7%` sensitivity bounds), **1,361 peak CapEx job-years/yr** → **245 permanent OpEx jobs**, **227,770 MT CO2e**.
 - **Labor-Market Crowding-Out (CGE-Lite)** (`crowding_out=True`): Supply-constrained displacement driven by unemployment vs NAIRU, shock-to-unemployed ratio, wage elasticity, and capital utilization (Bartik 2012 / Partridge-Rickman 2010).
 - **Cross-State MRIO**: Multi-state spillover tracking (e.g., Wake NC → Knox TN, DC → Manhattan NY).
 - **Packaging & Tooling**: `examples/` (5 runnable scripts + notebook), `Dockerfile`, `Makefile`, `docker-compose.yml`, and `scripts/verify.sh` local CI-parity script.
@@ -118,7 +118,7 @@ Requires Python 3.11+ and [`uv`](https://docs.astral.sh/uv/).
 ```bash
 git clone https://github.com/deluair/opensam.git
 cd opensam
-uv sync
+uv sync --all-extras
 ```
 
 ### 2. Build or Fetch Any US State
@@ -215,6 +215,16 @@ OpenSAM includes a pure-Python MCP 2024-11-05 stdio JSON-RPC 2.0 server (`python
 ```
 
 AI agents can also ingest [llms.txt](llms.txt) (or `GET /llms.txt`) and [agents/SKILL.md](agents/SKILL.md) for zero-hallucination BEA 402 code lookup, CapEx/OpEx separation rules, and signed counterfactual workflows.
+
+---
+
+## Model Validation, Governance & References
+
+OpenSAM enforces automated verification aligned with **Federal Reserve SR 26-2** model risk management standards (conceptual soundness, independent reconciliation, sensitivity/uncertainty quantification, and transparent limitation disclosure):
+
+- **Local CI & Mathematical Invariant Verification (`bash scripts/verify.sh`)**: Runs `ruff` static lint, `web/app.js` syntax check, offline quantitative invariant tests (`tests/test_quantitative_invariants.py`, `tests/test_core_unit.py` verifying Miyazawa closed-SAM equivalence, multi-sector HEM Schur complements, Ghosh forward extraction, Jacobi-minor SPA, shifted spectral radii, gravity cross-hauling, MRIO decoupled-limit parity, margin conservation, and fiscal/carbon finite guards), conditional 3-gate federal validation, and strict path/privacy/secret hygiene checks.
+- **3-Gate Federal Reconciliation (`uv run opensam validate --report VALIDATION_REPORT.md`)**: Audits 16 checks across national 402-sector I-O identities (Gate 1), county EFSY LP bounds & BEA `CAGDP2`/`CAINC5N` reconciliation (Gate 2), and regional multiplier bounds, scale monotonicity, cross-hauling realism, MRIO conservation, and fiscal/carbon identities (Gate 3).
+- **Key Peer-Reviewed & Federal Sources**: BEA 2017 Benchmark / 2025 Summary I-O & Regional Accounts (`CAGDP2`, `CAINC5N`, `CAEMP25N`); BLS QCEW 2025; US Census CBP 2023 / LEHD LODES8 2024 / ACS 5-Year 2024; US EPA USEEIO v1.3.0 (Ingwersen & Li 2024); Miller & Blair (2022); Miyazawa (1976); Defourny & Thorbecke (1984); Flegg & Webber (1997, 2000); Dietzenbacher & van der Linden (1997); Miller & Lahr (2001); Eckert, Fort, Schott, & Yang (2020); Lindall, Olson, & Alward (2006); Bartik (2012); Partridge & Rickman (2010).
 
 ---
 
