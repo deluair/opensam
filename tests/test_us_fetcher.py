@@ -1,4 +1,4 @@
-"""Fast offline unit tests for Nationwide US Fetcher, Validation Benchmark & CLI (Lane 6)."""
+"""Fast offline unit tests for Nationwide US Fetcher, Validation Benchmark & CLI."""
 
 from __future__ import annotations
 

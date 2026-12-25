@@ -475,7 +475,7 @@ List built counties/states with GDP, income, population, employment, retention.
 | `state` | string | optional 2-letter abbr | no |
 | `query` | string | substring on name/FIPS | no |
 | `sort_by` | string | `gdp` \| `population` \| `employment` \| `name`, default `gdp` | no |
-| `limit` | integer | 1–200, default 25 | no |
+| `limit` | integer | 1–600, default 25 | no |
 
 #### `run_economic_impact`
 

@@ -1768,7 +1768,7 @@ class Regionalizer:
         vintages = {
             "national_io": f"BEA 2017 Benchmark RAS-updated to {self.nat.year}",
             "county_industry": "BLS QCEW 2025 + Census CBP 2023 LP-unsuppressed",
-            "county_gdp": "BEA CAGDP2 / CAINC1 2025",
+            "county_gdp": "BEA CAGDP2 / CAINC5N 2025",
             "commuting": "Census LODES 2024 OD",
             "households": "Census ACS 5-Year 2024",
             "geography": "Census 2024 County Gazetteer",

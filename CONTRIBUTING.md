@@ -44,8 +44,7 @@ The `opensam` package lives under `src/opensam`. Run everything through `uv run`
 
 ```bash
 uv run opensam --help
-uv run pytest
-uv run ruff check .
+bash scripts/verify.sh
 ```
 
 ## Building the data
@@ -63,11 +62,13 @@ to `data/processed/` (gitignored). They never write to a database by hand.
 
 ## Pre-PR checklist (3 gates)
 
-Every pull request must pass all three gates before it is reviewed:
+Every pull request must pass local CI parity (`bash scripts/verify.sh`) and all three verification gates before it is reviewed:
 
-1. **Tests** — `uv run pytest` must pass. The suite covers solver identities,
-   NLP parsing, scenario superposition, API routes, and MCP dispatch.
-2. **Lint** — `uv run ruff check .` and `uv run ruff format --check .` must pass.
+1. **Tests** — `uv run --extra dev pytest -q` must pass. The suite covers solver
+   identities, quantitative invariants, NLP parsing, scenario superposition, API
+   routes, and MCP dispatch.
+2. **Lint & JS Syntax** — `uv run --extra dev ruff check src/ tests/ scripts/ examples/`
+   and `node --check web/app.js` must pass (zero path/privacy/secret leaks).
 3. **Scientific validation** — run the 3-gate validation suite and confirm
    **PASS** on all 16 checks (Gate 1 national I-O identities, Gate 2 county
    LP/BEA reconciliation, Gate 3 multiplier & regionalization axioms):

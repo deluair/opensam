@@ -22,6 +22,7 @@ import httpx
 import numpy as np
 import pandas as pd
 
+from opensam import __version__
 from opensam.engine.unsuppress import (
     CountyUnsuppressDiagnostics,
     unsuppress_cbp_county,
@@ -168,7 +169,11 @@ def download_qcew_county(
         return out_path
 
     url = f"https://data.bls.gov/cew/data/api/{year}/a/area/{code}.csv"
-    with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+    with httpx.Client(
+        timeout=timeout,
+        follow_redirects=True,
+        headers={"User-Agent": f"OpenSAM/{__version__} (public-federal-data-client)"},
+    ) as client:
         resp = client.get(url)
         resp.raise_for_status()
         out_path.write_bytes(resp.content)
@@ -875,7 +880,7 @@ def build_nc_county_pipeline(
     state_abbr: str = "NC",
     year: int = 2025,
 ) -> dict[str, Any]:
-    """Run the complete Lane 2 county data ingestion, unsuppression & reconciliation pipeline."""
+    """Run the complete county data ingestion, unsuppression & reconciliation pipeline."""
     PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
     nc_raw = RAW_DIR / "nc"
 
@@ -1180,7 +1185,7 @@ def main() -> None:
     report = build_nc_county_pipeline(state_abbr="NC", year=2025)
     s = report["summary"]
     print(
-        f"OpenSAM Lane 2 complete: {s['n_nc_counties']} NC counties, "
+        f"OpenSAM county ingestion complete: {s['n_nc_counties']} NC counties, "
         f"{s['n_us_counties_geo']} US geo counties, "
         f"{s['n_industry_rows']:,} industry rows, "
         f"{s['n_commuting_od_pairs']:,} OD pairs, "

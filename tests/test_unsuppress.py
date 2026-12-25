@@ -1,4 +1,4 @@
-"""Comprehensive tests for EFSY LP Unsuppression & County Data Ingestion (Lane 2).
+"""Comprehensive tests for EFSY LP Unsuppression & County Data Ingestion.
 
 Verifies:
 1. Exact Census Bureau CBP EMPSZES size-class bounds (incl. 260 vs 262..273 anti-double-count).

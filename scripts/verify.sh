@@ -48,7 +48,7 @@ else
     SELF_EXCLUDE=':(exclude)scripts/verify.sh'
     LOCK_EXCLUDE=':(exclude)uv.lock'
     LOCAL_PATH_RE='/Users/|/home/'
-    PRIVACY_RE='@gmail\.com|~/dotfiles|deluairbb|mddeluair'
+    PRIVACY_RE='@gmail\.com|@yahoo\.com|@hotmail\.com'
     SECRET_RE='sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN (RSA|OPENSSH|EC|PGP) PRIVATE KEY-----|ANTHROPIC_API_KEY|OPENAI_API_KEY'
 
     fail=0

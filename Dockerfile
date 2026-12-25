@@ -5,7 +5,7 @@
 #
 # Multi-stage build: dependencies are resolved in a throwaway build stage so
 # the final image ships only a slim Python 3.12 + uv runtime with a relocatable
-# virtualenv. Federal artifacts (BEA/BLS/Census/BTS) persist in /app/data.
+# virtualenv. Federal artifacts (BEA/BLS/Census/EPA) persist in /app/data.
 # ---------------------------------------------------------------------------
 
 # ---- Stage 1: build --------------------------------------------------------
@@ -40,7 +40,7 @@ COPY llms.txt ./
 ENV PATH="/app/.venv/bin:$PATH" \
     VIRTUAL_ENV="/app/.venv"
 
-# Persistent federal artifacts (BEA/BLS/Census/BTS) live here.
+# Persistent federal artifacts (BEA/BLS/Census/EPA) live here.
 RUN mkdir -p /app/data
 VOLUME ["/app/data"]
 

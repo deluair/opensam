@@ -215,14 +215,14 @@
     {
       id: "triangle_biotech_campus",
       name: "$250M Triangle Biomanufacturing",
-      description: "3-leg pharma production, R&D labs & specialized facility expansion.",
+      description: "3-leg pharmaceutical preparation, biologics manufacturing & scientific R&D expansion.",
       legs_count: 3,
       has_negative: false,
     },
     {
       id: "ev_battery_supply_chain",
       name: "$400M EV Battery Supply Chain",
-      description: "4-leg clean-energy battery cell plant, grid equipment & logistics.",
+      description: "4-leg storage battery cells, EV power electronics, traction motors & industrial machinery.",
       legs_count: 4,
       has_negative: false,
     },
@@ -239,7 +239,7 @@
     {
       id: "triangle_biomanufacturing_10yr",
       name: "Biopharma Manufacturing Campus (10-Year)",
-      description: "3-year $300M biomanufacturing campus construction followed by 7 years of full pharmaceutical operations.",
+      description: "2-year $300M biomanufacturing campus construction followed by 8 years of permanent biologics & pharma operations.",
       default_fips: ["37063"],
       horizon_years: 10,
     },
@@ -4397,16 +4397,21 @@
   function generateCodeSnippets(ctx) {
     const origin = window.location.origin && window.location.origin.startsWith("http")
       ? window.location.origin
-      : "http://127.0.0.1:8000";
+      : "http://127.0.0.1:8090";
 
     if (ctx === "scenarios") {
       const sid = state.activeCompositeId || "ai_datacenter_capex";
       const fipsOverride = resolveRegionOverrideValue(dom.scenarioRegionOverride.value);
-      const bodyObj = fipsOverride ? { fips: fipsOverride, rpc_method: state.rpcMethod } : {};
-      const pyFips = fipsOverride ? `, fips=${JSON.stringify(fipsOverride)}` : "";
+      const bodyObj = {
+        ...(fipsOverride ? { fips: fipsOverride } : {}),
+        ...(state.rpcMethod && state.rpcMethod !== "gravity" ? { rpc_method: state.rpcMethod } : {}),
+      };
+      const pyArgs = [`"${sid}"`];
+      if (fipsOverride) pyArgs.push(`fips=${JSON.stringify(fipsOverride)}`);
+      if (state.rpcMethod && state.rpcMethod !== "gravity") pyArgs.push(`rpc="${state.rpcMethod}"`);
       return {
         subtitle: `AI-Era Signed Composite Scenario · ${sid}`,
-        python: `from opensam import OpenSAM\n\nsam = OpenSAM()\nres = sam.scenario("${sid}"${pyFips})\nprint(f"Net Output: ${"${res.total.output:,.0f}"}")\nprint(f"Net Jobs:   {res.total.employment:,.1f}")\nprint(f"Net Tax:    ${"${res.fiscal.grand_total:,.0f}"}")`,
+        python: `from opensam import OpenSAM\n\nsam = OpenSAM()\nres = sam.scenario(${pyArgs.join(", ")})\nprint(f"Net Output: ${"${res.total.output:,.0f}"}")\nprint(f"Net Jobs:   {res.total.employment:,.1f}")\nprint(f"Net Tax:    ${"${res.fiscal.grand_total:,.0f}"}")`,
         cli: `# Run via OpenSAM Python API / HTTP server:\ncurl -s -X POST "${origin}/api/v1/scenarios/${sid}" \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify(bodyObj)}' | jq '{scenario: .scenario_name, net_output: .total.output, net_jobs: .total.employment}'`,
         curl: `curl -X POST "${origin}/api/v1/scenarios/${sid}" \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify(bodyObj, null, 2)}'`,
         mcp: JSON.stringify(
@@ -4418,8 +4423,10 @@
               name: "run_composite_scenario",
               arguments: {
                 preset_id: sid,
-                ...(fipsOverride ? { fips: fipsOverride } : {}),
-                rpc_method: state.rpcMethod,
+                ...(fipsOverride ? { fips_override: fipsOverride } : {}),
+                ...(state.rpcMethod && state.rpcMethod !== "gravity"
+                  ? { rpc_method_override: state.rpcMethod }
+                  : {}),
               },
             },
           },
@@ -4432,10 +4439,20 @@
     if (ctx === "lifecycle") {
       const payload = buildLifecyclePayload();
       const fipsArg = payload.fips ? `,\n    fips=${JSON.stringify(payload.fips)}` : "";
+      const lcCliParts = [
+        `opensam lifecycle`,
+        `--preset ${payload.preset_id}`,
+        ...(payload.fips ? [`--fips ${payload.fips.join(",")}`] : []),
+        `--rpc ${payload.rpc_method}`,
+        `--discount-rate ${payload.discount_rate}`,
+        payload.apply_crowding_out
+          ? `--crowding-out --unemployment ${payload.unemployment_rate}`
+          : `--no-crowding-out`,
+      ];
       return {
         subtitle: `10-Year Project Lifecycle (NPV) · ${payload.preset_id}`,
         python: `from opensam import OpenSAM\n\nsam = OpenSAM()\nres = sam.lifecycle(\n    "${payload.preset_id}",\n    apply_crowding_out=${payload.apply_crowding_out ? "True" : "False"},\n    discount_rate=${payload.discount_rate},\n    unemployment_rate=${payload.unemployment_rate},\n    rpc_method="${payload.rpc_method}"${fipsArg}\n)\nprint(f"NPV Output:  ${"${res.npv_output:,.0f}"}")\nprint(f"NPV Tax:     ${"${res.npv_fiscal_total:,.0f}"}")\nprint(f"Job-Years:   {res.cumulative_job_years:,.0f}")`,
-        cli: `# Execute 10-Year Lifecycle NPV endpoint:\ncurl -s -X POST "${origin}/api/v1/lifecycle" \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify(payload)}' | jq '{project: .project_name, npv_output, npv_fiscal_total, cumulative_job_years}'`,
+        cli: lcCliParts.join(" \\\n  "),
         curl: `curl -X POST "${origin}/api/v1/lifecycle" \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify(payload, null, 2)}'`,
         mcp: JSON.stringify(
           {
@@ -4459,10 +4476,16 @@
         sector_codes: [state.selectedSectorCode],
         rpc_method: state.rpcMethod,
       };
+      const contribCliParts = [
+        `opensam contribution`,
+        `--fips ${payload.fips.join(",")}`,
+        `--sectors ${payload.sector_codes.join(",")}`,
+        `--rpc ${payload.rpc_method}`,
+      ];
       return {
         subtitle: `Industry Contribution (HEM) · ${state.selectedFips.join(", ")} · BEA ${state.selectedSectorCode}`,
         python: `from opensam import OpenSAM\n\nsam = OpenSAM()\nres = sam.contribution(\n    fips=${JSON.stringify(payload.fips)},\n    sectors=${JSON.stringify(payload.sector_codes)},\n    rpc_method="${payload.rpc_method}",\n)\nprint(f"Region GDP Share: {res.share_of_region_gdp_pct:.2f}%")\nprint(f"Naive Overcount Prevented: {res.naive_overcount_pct:.1f}%")`,
-        cli: `# Execute HEM Contribution endpoint:\ncurl -s -X POST "${origin}/api/v1/contribution" \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify(payload)}' | jq '{gdp_share_pct: .share_of_region_gdp_pct, overcount_prevented_pct: .naive_overcount_pct}'`,
+        cli: contribCliParts.join(" \\\n  "),
         curl: `curl -X POST "${origin}/api/v1/contribution" \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify(payload, null, 2)}'`,
         mcp: JSON.stringify(
           {
@@ -4524,6 +4547,12 @@
       cliShockFlag,
       `--rpc ${req.rpc_method}`,
     ];
+    if (req.price_basis === "purchaser") {
+      cliParts.push(`--price-basis purchaser --demand-channel ${req.demand_channel}`);
+    }
+    if (req.apply_crowding_out) {
+      cliParts.push(`--crowding-out --unemployment ${req.unemployment_rate}`);
+    }
     if (req.include_mrio && req.mrio_fips.length) {
       cliParts.push(`--mrio ${req.mrio_fips.join(",")}`);
     }

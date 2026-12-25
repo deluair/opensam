@@ -1,4 +1,4 @@
-"""Tests for OpenSAM Lane 8: AI-Age Native Layer.
+"""Tests for OpenSAM AI-Age Native Layer (NL parser, composite scenarios & MCP server).
 
 Covers:
   1. Verification of ALL BEA 402 sector codes and county FIPS in SCENARIO_PRESETS

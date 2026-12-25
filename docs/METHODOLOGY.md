@@ -198,7 +198,7 @@ To bound static fixed-price multipliers in tight regional labor markets (Bartik 
 
 ## 9. Model Risk Governance & Validation (Federal Reserve SR 26-2 Alignment)
 
-OpenSAM is architected for institutional policy, municipal finance, and research auditability consistent with US interagency supervisory model risk management principles (**Federal Reserve SR 26-2**, issued April 17, 2026, superseding SR 11-7; deterministic quantitative economic models fall squarely inside SR 26-2 scope):
+OpenSAM is architected for institutional policy, municipal finance, and research auditability consistent with US interagency supervisory model risk management principles (**Federal Reserve SR 26-2: Revised Guidance on Model Risk Management**, issued April 17, 2026, superseding SR 11-7 and SR 21-8; deterministic quantitative economic models fall squarely inside SR 26-2 scope):
 
 1. **Conceptual Soundness & Glass-Box Equations:** Every structural identity (industry-technology $\mathbf{A}^{\text{dom}} = \mathbf{D}\mathbf{B}^{\text{dom}}$, EFSY HiGHS LP bounds, Sinkhorn doubly-constrained gravity, Miyazawa/closed-SAM closure, HEM Schur complement, Ghosh forward extraction, and Defourny–Thorbecke SPA) is documented and open to line-by-line inspection with zero proprietary adjustments.
 2. **Independent Algebraic & Federal Reconciliation Verification:**
@@ -237,7 +237,7 @@ OpenSAM is architected for institutional policy, municipal finance, and research
 ### Primary References
 - **Bartik, T. J. (2012):** The Future of State and Local Economic Development Policy: What Research Is Needed. *Growth and Change*, 43(4), 545–562.
 - **BEA (2023, 2025):** *Benchmark 2017 & Annual 2025 Input-Output Accounts of the United States (After Redefinitions, Producers' and Purchasers' Prices)*; *Regional Economic Accounts (`CAGDP2`, `CAINC5N`, `CAEMP25N`)*.
-- **Board of Governors of the Federal Reserve System, OCC, & FDIC (April 17, 2026, SR 26-2):** *Supervisory Guidance on Model Risk Management* (superseding SR 11-7).
+- **Board of Governors of the Federal Reserve System, OCC, & FDIC (April 17, 2026, SR 26-2):** *Revised Guidance on Model Risk Management* (superseding SR 11-7 and SR 21-8).
 - **Defourny, J., & Thorbecke, E. (1984):** Structural Path Analysis and Multiplier Decomposition within a Social Accounting Matrix Framework. *The Economic Journal*, 94(373), 111–136.
 - **Dietzenbacher, E., & van der Linden, J. A. (1997):** Sectoral and Spatial Linkages in the EC Production Structure. *Journal of Regional Science*, 37(2), 235–257.
 - **Dynan, K. E., Skinner, J., & Zeldes, S. P. (2004):** Do the Rich Save More? *Journal of Political Economy*, 112(2), 397–444.

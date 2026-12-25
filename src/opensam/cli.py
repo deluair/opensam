@@ -136,8 +136,8 @@ def _require_regional_solver():
     solver, solver_name = resolve_regional_solver()
     if solver is None:
         console.print(
-            "[bold red]Error:[/bold red] Regional SAM solver engine (Lane 3/4) is not yet available "
-            "in opensam.engine. Ensure regional SAM modules are built."
+            "[bold red]Error:[/bold red] Regional SAM solver engine is not available "
+            "in opensam.engine. Ensure regional SAM modules are installed and built."
         )
         raise typer.Exit(code=1)
     return solver, solver_name

@@ -1,7 +1,7 @@
 """Nationwide US On-Demand Federal Data Fetcher & State Builder for OpenSAM.
 
 Downloads and reconciles primary federal datasets for ANY of the 50 US states
-plus the District of Columbia (~3,143 counties) on demand, reusing Lane 2's
+plus the District of Columbia (~3,143 counties) on demand, reusing the core
 EFSY LP unsuppression and BEA Regional Accounts reconciliation pipeline:
 
 - Census County Business Patterns (CBP) API (keyless or via ``CENSUS_API_KEY``)
@@ -30,6 +30,7 @@ import httpx
 import numpy as np
 import pandas as pd
 
+from opensam import __version__
 from opensam.engine.unsuppress import (
     CountyUnsuppressDiagnostics,
     unsuppress_cbp_county,
@@ -445,7 +446,7 @@ def _download_file(
             httpx.Client(
                 timeout=timeout,
                 follow_redirects=True,
-                headers={"User-Agent": "OpenSAM/0.1 (public-federal-data-client)"},
+                headers={"User-Agent": f"OpenSAM/{__version__} (public-federal-data-client)"},
             ) as client,
             client.stream("GET", url) as resp,
         ):
@@ -580,7 +581,7 @@ def fetch_national_bea_io(
             )
             _extract_xlsx_flat(zpath, BEA_EXTRACTED_DIR)
 
-    # 2. Ensure US000 QCEW national employment CSV exists for Lane 1 employment mapping
+    # 2. Ensure US000 QCEW national employment CSV exists for national BEA employment mapping
     if force or not QCEW_US_2025_CSV.exists():
         QCEW_US_2025_CSV.parent.mkdir(parents=True, exist_ok=True)
         fetched = False
@@ -623,7 +624,7 @@ def fetch_national_bea_io(
 
 
 # ---------------------------------------------------------------------------
-# State-Level Federal Fetch + Lane 2 LP Unsuppression & BEA Reconciliation
+# State-Level Federal Fetch + EFSY LP Unsuppression & BEA Reconciliation
 # ---------------------------------------------------------------------------
 
 
@@ -989,7 +990,7 @@ def fetch_and_build_state(
     force: bool = False,
     timeout: float = 120.0,
 ) -> dict[str, Any]:
-    """Fetch federal datasets & run Lane 2 LP unsuppression + BEA reconciliation for ANY US state.
+    """Fetch federal datasets & run EFSY LP unsuppression + BEA reconciliation for ANY US state.
 
     Steps:
       1. Ensure Census Gazetteer & BEA national Regional ZIPs exist locally.
@@ -998,7 +999,7 @@ def fetch_and_build_state(
          (with graceful 2024 -> 2023 -> 2022 fallback).
       4. Fetch BLS QCEW for statewide ``{state_fips}000`` plus either requested
          ``qcew_counties`` or the top ``top_n_qcew`` largest counties by BEA GDP.
-      5. Run Lane 2's HiGHS EFSY LP unsuppression + BEA proprietor scaling + BEA
+      5. Run HiGHS EFSY LP unsuppression + BEA proprietor scaling + BEA
          ``CAINC5N`` labor income reconciliation + ``CAGDP2`` sector GDP recovery.
       6. Persist ``data/processed/county_*_{st}_{year}.parquet`` and register in
          ``data/processed/state_registry.json``.
@@ -1016,7 +1017,7 @@ def fetch_and_build_state(
     ensure_counties_gazetteer(build_parquet=True, force=False, timeout=timeout)
     ensure_bea_regional_zips(force=False, timeout=timeout)
 
-    # 2. Extract state BEA Regional Accounts via Lane 2
+    # 2. Extract state BEA Regional Accounts
     bea_tables = fetch_state_bea_regional(state_abbr=abbr)
     bea_year = _latest_bea_year_col(bea_tables["cagdp2"], preferred=year_qcew)
     bea_emp_year = _latest_bea_year_col(bea_tables["caemp25n"], preferred=2022)
@@ -1129,7 +1130,7 @@ def fetch_and_build_state(
         acs_year=year_acs,
     )
 
-    # 6. Run Lane 2 ingestion & reconciliation pipeline
+    # 6. Run county ingestion & reconciliation pipeline
     if od_files:
         od_df, lodes_ret_df = ingest_lodes8_commuting(
             od_files=od_files,

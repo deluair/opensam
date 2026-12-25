@@ -105,7 +105,7 @@ TN and TX have `$0.00` state income tax (no state IIT); NY, CA, and DC carry the
 - **Multi-Year Project Lifecycle NPV** (`sam.lifecycle`): `ai_datacenter_10yr` (Wake NC) = **$1.57B cumulative / $1.34B NPV** output at `3.5%` real (configurable to OMB Circular A-4's `2.0%` real rate or `3%/7%` sensitivity bounds), **1,361 peak CapEx job-years/yr** → **245 permanent OpEx jobs**, **227,770 MT CO2e**.
 - **Labor-Market Crowding-Out (CGE-Lite)** (`crowding_out=True`): Supply-constrained displacement driven by unemployment vs NAIRU, shock-to-unemployed ratio, wage elasticity, and capital utilization (Bartik 2012 / Partridge-Rickman 2010).
 - **Cross-State MRIO**: Multi-state spillover tracking (e.g., Wake NC → Knox TN, DC → Manhattan NY).
-- **Packaging & Tooling**: `examples/` (5 runnable scripts + notebook), `Dockerfile`, `Makefile`, `docker-compose.yml`, and `scripts/verify.sh` local CI-parity script.
+- **Packaging & Tooling**: `examples/` (4 runnable scripts + 1 Jupyter notebook), `Dockerfile`, `Makefile`, `docker-compose.yml`, and `scripts/verify.sh` local CI-parity script.
 
 ---
 

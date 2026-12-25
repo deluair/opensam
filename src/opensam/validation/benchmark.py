@@ -5,7 +5,7 @@ Runs three independent audit gates across the entire OpenSAM stack:
   - Gate 2: County EFSY LP Unsuppression & BEA Regional Reconciliation (CAINC5N/CAGDP2)
   - Gate 3: Regional Multiplier, Cross-Hauling, MRIO, Fiscal & Carbon Axioms
 
-Lane 3/4 SAM solver modules are imported lazily inside Gate 3 so this module
+Regional SAM solver modules are imported lazily inside Gate 3 so this module
 imports cleanly regardless of which engine layers are installed.
 """
 
@@ -125,18 +125,18 @@ def _read_parquet(path: Path) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
-# Lazy Resolver for Lane 3/4 Regional SAM Solver
+# Lazy Resolver for Regional SAM Solver
 # ---------------------------------------------------------------------------
 
 SolverFn = Callable[[ShockRequest], ShockResult]
 
 
 def resolve_regional_solver() -> tuple[SolverFn | None, str | None]:
-    """Lazily locate and instantiate the Lane 3/4 Regional SAM shock solver.
+    """Lazily locate and instantiate the Regional SAM shock solver.
 
     Probes canonical ``opensam.engine`` module/symbol names without importing
     them at module load time, so ``opensam.validation.benchmark`` always
-    imports cleanly even before Lanes 3/4 finish.
+    imports cleanly even when optional solver layers are absent.
     """
     module_candidates = (
         "opensam.engine.sam",
@@ -515,9 +515,9 @@ def run_gate3_multipliers_and_axioms(
                 name="Regional SAM Solver Availability",
                 passed=True,
                 status="SKIP",
-                measured="Lane 3/4 SAM engine not yet installed",
+                measured="Regional SAM solver not installed",
                 threshold="Regional SAM solver present",
-                details="Gate 3 automatically activates once Lane 3/4 SAM solver is available.",
+                details="Gate 3 automatically activates when the regional SAM solver is available.",
             )
         )
         return checks, bench_rows, rpc_rows, mrio_rows
