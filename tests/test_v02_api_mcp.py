@@ -20,6 +20,10 @@ from opensam.engine.dynamic import LifecycleResult
 from opensam.engine.margins import MarginSplit
 from opensam.schemas import ShockResult
 
+from .conftest import requires_multistate_data
+
+pytestmark = requires_multistate_data
+
 client = TestClient(fastapi_app)
 runner = CliRunner()
 

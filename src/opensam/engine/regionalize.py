@@ -946,7 +946,8 @@ class Regionalizer:
             raise FileNotFoundError(
                 f"State {st!r} (FIPS {prefix}) is not built on disk (missing artifacts: {missing}). "
                 f"Built states available: {avail}. "
-                f"Run `opensam fetch-state {st}` or `ensure_state_data({st!r})` to build it."
+                f"Run `opensam fetch --state {st}` or "
+                f"`opensam.ingest.us_fetcher.fetch_and_build_state({st!r})` to build it."
             )
 
         ind_df = _read_parquet(paths["industry"])

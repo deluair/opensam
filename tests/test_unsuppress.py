@@ -42,6 +42,8 @@ from opensam.schemas import (
     RAW_DIR,
 )
 
+from .conftest import requires_nc_data, requires_raw_bea_regional, requires_raw_nc_data
+
 
 def _read_parquet(path: Path) -> pd.DataFrame:
     con = duckdb.connect()
@@ -118,6 +120,7 @@ def test_efsy_lp_strict_bounds_and_adding_up() -> None:
         assert nd["lb"] - 1e-6 <= solved[nid] <= nd["ub"] + 1e-6
 
 
+@requires_raw_nc_data
 def test_real_cbp_and_qcew_lp_unsuppression_bounds_and_accuracy() -> None:
     """Test real CBP + QCEW LP unsuppression on Wake, Durham, Orange, and Franklin."""
     cbp_nc = _load_cbp_json(RAW_DIR / "nc" / "cbp_2023_nc.json")
@@ -151,6 +154,7 @@ def test_real_cbp_and_qcew_lp_unsuppression_bounds_and_accuracy() -> None:
 # ---------------------------------------------------------------------------
 
 
+@requires_nc_data
 def test_us_counties_geo_complete() -> None:
     assert COUNTY_GEO_PARQUET.exists()
     df = _read_parquet(COUNTY_GEO_PARQUET)
@@ -165,6 +169,7 @@ def test_us_counties_geo_complete() -> None:
     assert -79.0 < wake["lon"] < -78.2
 
 
+@requires_nc_data
 def test_nc_households_complete_and_consistent() -> None:
     assert COUNTY_HOUSEHOLDS_PARQUET.exists()
     df = _read_parquet(COUNTY_HOUSEHOLDS_PARQUET)
@@ -190,6 +195,7 @@ def test_nc_households_complete_and_consistent() -> None:
     assert 85_000 < wake_med < 125_000
 
 
+@requires_nc_data
 def test_nc_commuting_lodes8_and_triangle_retention() -> None:
     assert COUNTY_COMMUTING_PARQUET.exists()
     od = _read_parquet(COUNTY_COMMUTING_PARQUET)
@@ -222,6 +228,7 @@ def test_nc_commuting_lodes8_and_triangle_retention() -> None:
     assert nc_ret > 0.90
 
 
+@requires_nc_data
 def test_nc_macro_and_gdp_by_sector_complete_and_reconciled() -> None:
     assert COUNTY_MACRO_PARQUET.exists()
     assert COUNTY_GDP_BY_SECTOR_PARQUET.exists()
@@ -264,6 +271,7 @@ def test_nc_macro_and_gdp_by_sector_complete_and_reconciled() -> None:
     assert float(rel_err.max()) < 0.005
 
 
+@requires_nc_data
 def test_nc_county_industry_complete_zero_nans_and_bea_reconciled() -> None:
     assert COUNTY_INDUSTRY_PARQUET.exists()
     ind = _read_parquet(COUNTY_INDUSTRY_PARQUET)
@@ -291,6 +299,8 @@ def test_nc_county_industry_complete_zero_nans_and_bea_reconciled() -> None:
     assert orange.loc["921140", "labor_income_usd"] < 5.0 * orange.loc["921140", "wages_usd"]
 
 
+@requires_nc_data
+@requires_raw_bea_regional
 def test_unsuppress_report_json_and_nationwide_bea_support() -> None:
     assert COUNTY_UNSUPPRESS_REPORT_JSON.exists()
     report = json.loads(COUNTY_UNSUPPRESS_REPORT_JSON.read_text(encoding="utf-8"))

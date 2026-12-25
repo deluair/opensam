@@ -14,6 +14,10 @@ from opensam.ingest.us_fetcher import (
     state_artifact_paths,
 )
 
+from .conftest import requires_multistate_data
+
+pytestmark = requires_multistate_data
+
 FLAGSHIP_STATES: dict[str, int] = {
     "NC": 100,
     "TN": 95,

@@ -48,8 +48,15 @@ Pure-Python MCP 2024-11-05 stdio JSON-RPC 2.0 server (`python -m opensam.ai.mcp_
 uv run opensam sectors --query "biotech"
 uv run opensam counties --state NC
 
-# Run a single-sector regional SAM shock with MRIO spillovers & 90% CI
+# Run a single-sector regional SAM shock with MRIO spillovers, margining, CGE-Lite & 90% CI
 uv run opensam shock --fips 37183 --sector 541511 --output 100000000 --rpc gravity --mrio 37063,37135 --uq
+uv run opensam shock --fips 48453 --sector 325412 --output 50000000 --price-basis purchaser --crowding-out --unemployment 0.035
+
+# Run HEM industry contribution, 10-year lifecycle NPV, BEA margin split & MCP server
+uv run opensam contribution --fips 37063 --sectors 325412,325414,541700
+uv run opensam lifecycle --preset ai_datacenter_10yr --fips 37183 --discount-rate 0.035
+uv run opensam margins --sector 325412 --channel pce
+uv run opensam mcp --list-tools
 
 # Compare RPC methodologies (Gravity vs FLQ vs AFLQ vs SLQ)
 uv run opensam compare-rpc --fips 37183 --sector 325412 --output 100000000
@@ -124,12 +131,17 @@ net_res = run_composite_scenario(ai_reallocation, solver_fn)
 
 Start with `uv run opensam serve --host 127.0.0.1 --port 8090` (interactive OpenAPI docs at `/docs`):
 
-- `GET /api/health` — Service health & loaded model metadata
-- `GET /api/sectors` — Search/list 402 BEA detail sectors
-- `GET /api/regions` — List built counties & states with 2025 macro totals
-- `POST /api/shock` — Execute `ShockRequest` and return `ShockResult`
-- `POST /api/compare-rpc` — Compare Gravity, FLQ, AFLQ, and SLQ multipliers
-- `GET /api/audit/{fips}` — County BEA reconciliation, LP unsuppression & LODES8 diagnostics
+- `GET /api/v1/health` — Service health (`ok` or `uninitialized` before data build), built states, sector/county counts & vintages
+- `GET /api/v1/sectors` — Search/list 402 BEA detail sectors (`?q=`, `?group=`)
+- `GET /api/v1/regions` — List region presets and built counties & states with 2025 macro totals (`?state=NC|TN|TX|CA|NY|DC|ALL`)
+- `POST /api/v1/shock` — Execute `ShockRequest` (includes `rpc_comparison`, optional `price_basis="purchaser"`, `apply_crowding_out`, MRIO, SPA, 90% CI)
+- `POST /api/v1/contribution` — Exact HEM / Modified-SAM industry contribution (zero double-counting)
+- `GET /api/v1/lifecycle/presets` & `POST /api/v1/lifecycle` — List and run multi-year CapEx → OpEx lifecycle NPV scenarios
+- `GET /api/v1/margins/{sector_code}` — BEA 2017 purchaser-to-producer margin split (`?demand_channel=auto|pce|equipment`)
+- `GET /api/v1/audit/{fips}` — County BEA reconciliation, LP unsuppression, ACS5 households & LODES8 diagnostics
+- `GET /api/v1/scenarios` & `POST /api/v1/scenarios/{scenario_id}` — List and run signed composite scenarios
+- `POST /api/v1/nl-shock` — Deterministic natural-language shock parsing & execution
+- `GET /llms.txt` — Machine-readable AI agent manifest
 
 ## Verified Public Federal Data Vintages
 

@@ -30,6 +30,10 @@ from opensam.engine.sam import (
 from opensam.schemas import RPCMethod, ShockRequest
 from opensam.validation.benchmark import resolve_regional_solver, run_validation_suite
 
+from .conftest import requires_nc_and_epa
+
+pytestmark = requires_nc_and_epa
+
 
 @pytest.fixture(scope="module")
 def engine() -> RegionalSAMEngine:

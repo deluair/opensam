@@ -22,6 +22,10 @@ from opensam.engine.margins import (
 )
 from opensam.schemas import NATIONAL_SECTORS_PARQUET
 
+from .conftest import requires_raw_bea_margins
+
+pytestmark = requires_raw_bea_margins
+
 SHARE_COLUMNS = [
     "producer_share",
     "wholesale_share",

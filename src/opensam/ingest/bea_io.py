@@ -518,7 +518,8 @@ def _ras_balance(
 
     max_err = float("inf")
     iters = 0
-    for iters in range(1, max_iter + 1):
+    for step in range(1, max_iter + 1):
+        iters = step
         rs = Z.sum(axis=1)
         r_mult = np.divide(r_t, rs, out=np.zeros_like(rs), where=rs > 0.0)
         Z *= r_mult[:, None]

@@ -18,6 +18,10 @@ from opensam.schemas import (
     SectorInfo,
 )
 
+from .conftest import requires_national_io
+
+pytestmark = requires_national_io
+
 EXPECTED_NPZ_KEYS = {
     "codes",
     "A_dom",

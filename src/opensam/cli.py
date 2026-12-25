@@ -809,7 +809,7 @@ def cmd_margins(
 
     try:
         split = get_margin_split(sector.strip(), demand_channel=ch_norm)  # type: ignore[arg-type]
-    except KeyError as exc:
+    except (KeyError, FileNotFoundError) as exc:
         console.print(f"[bold red]Error:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc
 

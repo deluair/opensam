@@ -15,6 +15,8 @@ from opensam import (
 )
 from opensam.api.server import app
 
+from .conftest import requires_nc_and_epa
+
 client = TestClient(app)
 
 
@@ -56,6 +58,7 @@ def test_static_web_studio_and_llms_txt() -> None:
 # ---------------------------------------------------------------------------
 
 
+@requires_nc_and_epa
 def test_health_endpoint() -> None:
     resp = client.get("/api/v1/health")
     assert resp.status_code == 200
@@ -69,6 +72,7 @@ def test_health_endpoint() -> None:
     assert len(data["vintages"]) >= 4
 
 
+@requires_nc_and_epa
 def test_regions_endpoint() -> None:
     resp = client.get("/api/v1/regions")
     assert resp.status_code == 200
@@ -87,6 +91,7 @@ def test_regions_endpoint() -> None:
     assert 0.40 < by_fips["37183"]["lodes_commute_retention_rate"] < 0.65
 
 
+@requires_nc_and_epa
 def test_sectors_endpoint() -> None:
     resp = client.get("/api/v1/sectors")
     assert resp.status_code == 200
@@ -106,6 +111,7 @@ def test_sectors_endpoint() -> None:
 # ---------------------------------------------------------------------------
 
 
+@requires_nc_and_epa
 def test_shock_wake_software_with_mrio_and_uq() -> None:
     payload = {
         "fips": ["37183"],
@@ -154,6 +160,7 @@ def test_shock_wake_software_with_mrio_and_uq() -> None:
     )
 
 
+@requires_nc_and_epa
 def test_shock_durham_biotech_with_mrio_and_uq() -> None:
     payload = {
         "fips": ["37063"],
@@ -185,6 +192,7 @@ def test_shock_durham_biotech_with_mrio_and_uq() -> None:
     assert mrio_by_fips["37183"].output > mrio_by_fips["37135"].output > 0.0
 
 
+@requires_nc_and_epa
 def test_shock_invalid_sector_returns_400() -> None:
     resp = client.post(
         "/api/v1/shock",
@@ -198,6 +206,7 @@ def test_shock_invalid_sector_returns_400() -> None:
 # ---------------------------------------------------------------------------
 
 
+@requires_nc_and_epa
 @pytest.mark.parametrize("fips", ["37063", "37183", "37000"])
 def test_county_audit_endpoint(fips: str) -> None:
     resp = client.get(f"/api/v1/audit/{fips}")
@@ -230,6 +239,7 @@ def test_county_audit_endpoint(fips: str) -> None:
     assert sum(b["count"] for b in data["household_brackets"]) == hh["total_households"]
 
 
+@requires_nc_and_epa
 def test_county_audit_unknown_fips_returns_404() -> None:
     resp = client.get("/api/v1/audit/99999")
     assert resp.status_code == 404
@@ -240,6 +250,7 @@ def test_county_audit_unknown_fips_returns_404() -> None:
 # ---------------------------------------------------------------------------
 
 
+@requires_nc_and_epa
 def test_scenarios_list_and_ai_datacenter_opex() -> None:
     r_list = client.get("/api/v1/scenarios")
     assert r_list.status_code == 200
@@ -265,6 +276,7 @@ def test_scenarios_list_and_ai_datacenter_opex() -> None:
     assert dc["fiscal"]["grand_total"] > 0.0
 
 
+@requires_nc_and_epa
 def test_ai_automation_reallocation_signed_superposition() -> None:
     resp = client.post("/api/v1/scenarios/ai_automation_reallocation")
     assert resp.status_code == 200
@@ -304,6 +316,7 @@ def test_unknown_scenario_returns_404() -> None:
 # ---------------------------------------------------------------------------
 
 
+@requires_nc_and_epa
 def test_nl_shock_endpoint_positive_and_parse_only() -> None:
     prompt = "$250M biotech expansion in Durham County with Research Triangle spillovers"
     r_exec = client.post("/api/v1/nl-shock", json={"prompt": prompt, "execute": True})
@@ -334,6 +347,7 @@ def test_nl_shock_endpoint_positive_and_parse_only() -> None:
 # ---------------------------------------------------------------------------
 
 
+@requires_nc_and_epa
 def test_python_sdk_opensam_smoke() -> None:
     sam = OpenSAM()
 

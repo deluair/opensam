@@ -1,6 +1,6 @@
 # OpenSAM Methodology & Econometric Architecture
 
-**OpenSAM** (`v0.1.0`) is a clean-room, open-source US regional Input-Output (I-O) and Social Accounting Matrix (SAM) engine built exclusively from public federal statistical accounts. Every matrix, trade coefficient, commuting retention rate, tax parameter, and emission factor traces to a primary US government release or peer-reviewed regional science estimator — with zero proprietary data, zero black-box adjustments, and reproducible build artifacts.
+**OpenSAM** (`v0.2.0`) is a clean-room, open-source US regional Input-Output (I-O) and Social Accounting Matrix (SAM) engine built exclusively from public federal statistical accounts. Every matrix, trade coefficient, commuting retention rate, margin share, tax parameter, and emission factor traces to a primary US government release or peer-reviewed regional science estimator — with zero proprietary data, zero black-box adjustments, and reproducible build artifacts.
 
 ---
 
@@ -168,22 +168,43 @@ To guarantee **zero double-counting** between direct Scope 1 and upstream Scope 
 
 ---
 
-## 8. Known Limitations & Honest Comparison vs. IMPLAN, BEA RIMS II & EPA `stateior`
+## 8. v0.2.0 Extensions: BEA Margining, HEM Contribution, Lifecycle NPV & CGE-Lite
+
+### 8.1 BEA 2017 Purchaser-to-Producer Price Margining (`src/opensam/engine/margins.py`)
+When expenditures are observed in retail/delivered purchasers' prices (`price_basis="purchaser"`), OpenSAM unmargins each tangible commodity $i$ directly from BEA's 2017 Benchmark Detail Use Tables (`PUR_Detail` vs `PRO_Detail`) across final-demand channels (`F01000` PCE, `F02E00` Private Equipment, and other final demand):
+
+$$s_i^{\text{prod}} = \frac{\text{PRO}_{i,c}}{\text{PUR}_{i,c}}, \qquad s_i^{\text{margin}} = 1 - s_i^{\text{prod}}$$
+
+Total trade and transport margin $s_i^{\text{margin}}$ is allocated proportionally to BEA's exact channel margin pools ($\text{PRO}_{m,c} - \text{PUR}_{m,c}$) across matched BEA wholesale (`42*`), retail (`44*`/`45*`/`4B*`), and five freight modes (`481000` Air, `482000` Rail, `483000` Water, `484000` Truck, `486000` Pipeline), guaranteeing exact dollar conservation $\sum_\ell x_\ell = X_{\text{purchaser}}$. Pure services, utilities, construction, and the 24 margin-provider sectors remain unmargined ($s^{\text{prod}} = 1$).
+
+### 8.2 Hypothetical Extraction Method (HEM) Industry Contribution (`src/opensam/engine/contribution.py`)
+To measure an existing industry or multi-sector cluster $S$'s regional economic footprint without own-sector or within-cluster double-counting (Dietzenbacher & van der Linden 1997; Miller & Lahr 2001; Watson et al. 2015), OpenSAM partitions the $411 \times 411$ closed SAM into $S$ and $U = R \cup H$, zeros rows $S$ to form $\widetilde{\mathbf{A}}_{\text{SAM}}$, and solves:
+
+$$\mathbf{z}_S = \mathbf{x}_S, \qquad \mathbf{z}_U = (\mathbf{I}_U - \mathbf{A}_{UU})^{-1}\mathbf{A}_{US}\mathbf{x}_S \ge \mathbf{0}$$
+
+By the Schur-complement identity, this equals $\mathbf{M}_{\text{SAM}}[\mathbf{M}_{SS}^{-1}\mathbf{x}_S;\,\mathbf{0}_U]$, guaranteeing $\mathbf{z}_S = \mathbf{x}_S$ exactly and non-negative backward/induced linkages alongside Ghosh forward extraction linkages $\text{FL}_S = \mathbf{x}_S^\top \mathbf{B}_{SR}(\mathbf{I}_R - \mathbf{B}_{RR})^{-1}\mathbf{1}_R$.
+
+### 8.3 CGE-Lite Crowding-Out & Multi-Year Lifecycle NPV (`src/opensam/engine/dynamic.py`)
+To bound static fixed-price multipliers in tight regional labor markets (Bartik 2012; Partridge & Rickman 2010), `apply_supply_constraint` computes a closed-form employment displacement factor $\phi \in [0, 0.65]$ from logistic tightness relative to NAIRU ($u$ vs $u^*$), shock absorption against the regional unemployed pool $U_0 = E_0 \cdot u / (1 - u)$, wage elasticity $\sigma$, and capital utilization, with real output dampening $0.88\,\phi$. Multi-year capital projects (`run_lifecycle_scenario`) evaluate annual CapEx/OpEx vector superpositions across horizon $t = 1 \dots N$, separating temporary construction job-years from steady-state permanent jobs and discounting annual flows at $\delta_t = (1 + r)^{-t}$ (OMB Circular A-4 default $r = 3.5\%$).
+
+---
+
+## 9. Known Limitations & Honest Comparison vs. IMPLAN, BEA RIMS II & EPA `stateior`
 
 ### Modeling Assumptions & Known Limitations
-1. **Fixed Leontief Production & Constant Returns:** Like all static I-O/SAM frameworks, OpenSAM assumes fixed input proportions, no supply-side capacity constraints, and constant relative prices. Large shocks that tighten local labor or housing markets require a CGE model rather than static SAM.
+1. **Fixed Leontief Production & Stylized CGE-Lite:** Base I-O/SAM multipliers assume fixed input proportions and constant relative prices. Enabling `crowding_out=True` adds a stylized closed-form Bartik (2012) / Partridge–Rickman (2010) labor-market and capacity-utilization displacement adjustment rather than a full multi-market price-clearing dynamic CGE model.
 2. **2017 Benchmark Technology Updated via 71-Sector RAS:** While 2025 output, value added, compensation, PCE, and QCEW employment are current to 2025, intra-summary technical input proportions among the 402 detail industries inherit the 2017 BEA benchmark structure until BEA publishes the 2022 Detail Benchmark.
-3. **County Unsuppression Scope:** Currently 9 major North Carolina counties plus statewide NC use full 2025 QCEW + 2023 CBP HiGHS LP fusion; the remaining 91 NC counties use 2023 CBP HiGHS LP scaled to 2025 BEA `CAGDP2`/`CAINC5N` macro controls (full 3,143 US county QCEW ingestion is an engineering expansion, not a methodological limit).
+3. **County Unsuppression Scope:** Flagship QCEW-fused counties across the 6 built jurisdictions (`CA`, `DC`, `NC`, `NY`, `TN`, `TX`, 570 counties total) use full 2025 QCEW + 2023 CBP HiGHS LP fusion; remaining counties use 2023 CBP HiGHS LP scaled to 2025 BEA `CAGDP2`/`CAINC5N` macro controls (any of 50 states + DC can be built on demand via `opensam fetch --state XX`).
 4. **Gravity Distance-Decay Calibration:** Sector $\beta_i$ exponents are calibrated from published regional science and trade-cost literature rather than fitted directly to micro-level Commodity Flow Survey (CFS) shipment records (which cover only 132 CFS areas and omit most services).
 5. **BEA `CAEMP25N` Proprietor Vintage:** County proprietor-to-wage-salary employment ratios use BEA `CAEMP25N` (2022 latest vintage) combined with 2025 `CAINC5N` proprietors' income.
 
 ### Honest Feature Comparison
 
-| Capability | OpenSAM (`v0.1.0`) | Commercial IMPLAN | BEA RIMS II | US EPA `stateior` / USEEIO |
+| Capability | OpenSAM (`v0.2.0`) | Commercial IMPLAN | BEA RIMS II | US EPA `stateior` / USEEIO |
 |---|---|---|---|---|
 | **License & Transparency** | MIT open-source; every equation & federal file auditable | Proprietary black-box; annual commercial license | Paid regional multiplier tables; closed source | Public domain (R); open source |
 | **Sector Detail** | 402 BEA Detail industries (2025 RAS-updated) | ~528–546 sectors (BEA + proprietary splits) | 372 detail / 64 aggregate industries | 71 summary (state) / ~400 detail (national) |
-| **Geographic Granularity** | County & multi-county (100 NC counties active; 3,222 US geo ready) | US counties & ZIP codes | Counties & MSAs | State-level (two-region State-RoUS) |
+| **Geographic Granularity** | County & multi-county (6 flagship states / 570 counties; 3,115-county US master index; on-demand 50 states + DC) | US counties & ZIP codes | Counties & MSAs | State-level (two-region State-RoUS) |
 | **Data Unsuppression** | Open HiGHS LP (EFSY) over CBP `EMPSZES` + QCEW + BEA | Proprietary RAS/Biproportional + CEW/CBP | BEA internal unsuppressed regional series | State-level BEA/QCEW |
 | **Trade / RPC Model** | Doubly-constrained Gravity + FLQ / AFLQ / SLQ side-by-side | Proprietary gravity + econometric trade flows | Simple / modified location quotients | Commodity Flow Survey + FAF (goods) / LQ (services) |
 | **Household SAM Closure** | 9-bracket ACS5 2024 + LODES8 2024 commuting retention | 9-bracket SAM + commuting & institutional transfers | Single-household Type II (with regional earnings adj.) | Not closed for regional household SAM (Type I focus) |

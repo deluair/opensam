@@ -71,15 +71,14 @@ Add to `.mcp.json` (zero extra dependencies — pure Python stdlib JSON-RPC 2.0)
 | `ai_datacenter_10yr` | $500M CapEx buildout -> $100M/yr OpEx | Wake `37183` | 10 yr @ 3.5% (OMB A-4) |
 | `triangle_biomanufacturing_10yr` | $300M biopharma facility -> $250M/yr production | Durham `37063` | 10 yr @ 3.5% (OMB A-4) |
 
-### v0.2.0 SDK-Only Features (no CLI/REST command)
+### v0.2.0 Capabilities Across All Four Surfaces (SDK, CLI, REST, MCP)
 
-Use the Python SDK (`from opensam import OpenSAM`) for these:
+All v0.2.0 features are first-class across the Python SDK, CLI, FastAPI REST API, and 10-tool MCP server:
 
-- `sam.margin_split(sector_code)` + `sam.shock(..., price_basis="purchaser")` — BEA 2017 purchaser-to-producer margining.
-- `sam.contribution(fips, sectors)` — HEM / Modified-SAM industry contribution (zero double-counting).
-- `sam.lifecycle(preset_id)` — multi-year CapEx/OpEx lifecycle NPV with CGE-Lite bounds.
-- `sam.shock(..., crowding_out=True)` — CGE-Lite labor-market crowding-out.
-- `sam.states()` / `sam.counties(state=...)` — multi-state discovery (CA, DC, NC, NY, TN, TX).
+- **BEA 2017 Purchaser-to-Producer Margining**: `sam.margin_split(code)` / `sam.shock(..., price_basis="purchaser")` | CLI `opensam margins` & `opensam shock --price-basis purchaser` | REST `GET /api/v1/margins/{sector_code}` & `POST /api/v1/shock` | MCP `get_bea_margin_split` & `run_economic_impact`.
+- **HEM Industry Contribution (zero double-counting)**: `sam.contribution(fips, sectors)` | CLI `opensam contribution` | REST `POST /api/v1/contribution` | MCP `run_industry_contribution`.
+- **Multi-Year Lifecycle NPV + CGE-Lite Crowding-Out**: `sam.lifecycle(preset_id)` & `sam.shock(..., crowding_out=True)` | CLI `opensam lifecycle` & `opensam shock --crowding-out` | REST `POST /api/v1/lifecycle` & `POST /api/v1/shock` | MCP `run_lifecycle_scenario` & `run_economic_impact`.
+- **Multi-State Discovery (CA, DC, NC, NY, TN, TX)**: `sam.states()` / `sam.counties(state=...)` | CLI `opensam counties --state TX` | REST `GET /api/v1/regions?state=TX` | MCP `list_regions`.
 
 ## 5. CLI Fallback (When MCP Is Not Mounted)
 
@@ -88,5 +87,9 @@ uv run opensam sectors --query "data center"
 uv run opensam counties --state NC
 uv run opensam fetch --state TN --counties 47093     # on-demand any of 50 states + DC
 uv run opensam shock --fips 37063 --sector 325412 --output 250000000 --rpc gravity --mrio 37183,37135
+uv run opensam shock --fips 48453 --sector 325412 --output 50000000 --price-basis purchaser --crowding-out
+uv run opensam contribution --fips 37063 --sectors 325412,325414,541700
+uv run opensam lifecycle --preset ai_datacenter_10yr --fips 37183
+uv run opensam margins --sector 325412 --channel pce
 uv run opensam compare-rpc --fips 37183 --sector 541511 --output 100000000
 ```

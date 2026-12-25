@@ -7,7 +7,7 @@ the ~3,115-county nationwide BEA 2025 + Census Gazetteer master index at
 ``data/processed/us_counties_master_2025.parquet``.
 
 Usage:
-    source ~/dotfiles/secrets.sh
+    export CENSUS_API_KEY="your-key"  # optional; Census CBP/ACS also work keyless
     uv run python scripts/build_multistate.py
     uv run python scripts/build_multistate.py --states DC TN
 """

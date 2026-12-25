@@ -6,7 +6,7 @@ and an MCP (Model Context Protocol) stdio server. All four resolve to the same
 verified federal datasets (BEA 2017 Benchmark I-O RAS-updated to 2025, BLS QCEW
 2025, Census CBP/LODES8/ACS, US EPA USEEIO v1.3.0).
 
-Version: `0.1.0` · License: MIT · Python `>=3.11`
+Version: `0.2.0` · License: MIT · Python `>=3.11`
 
 ---
 
@@ -42,6 +42,10 @@ Run a regional Type I + Type SAM impact shock.
 | `labor_income` | `float \| None` | `None` | Direct labor income shock in USD. |
 | `rpc` | `RPCMethod` | `"gravity"` | `"gravity"`, `"flq"`, `"aflq"`, or `"slq"`. |
 | `flq_delta` | `float` | `0.25` | Flegg FLQ convexity parameter in `(0, 1)`. |
+| `price_basis` | `PriceBasis` | `"producer"` | `"producer"` (factory/service gate) or `"purchaser"` (auto-unmargined via BEA 2017 tables). |
+| `demand_channel` | `DemandChannel` | `"auto"` | BEA margin channel when `price_basis="purchaser"`: `"auto"`, `"pce"`, or `"equipment"`. |
+| `crowding_out` | `bool` | `False` | Enable CGE-Lite labor-market crowding-out bounds (Bartik 2012). |
+| `unemployment_rate` | `float` | `0.038` | Regional unemployment rate for CGE-Lite crowding-out, in `(0, 0.5)`. |
 | `mrio` | `str \| Sequence[str] \| None` | `None` | Optional spillover county FIPS code(s) for MRIO. |
 | `uncertainty` | `bool` | `False` | Enable Monte Carlo 90% confidence intervals. |
 | `mc_draws` | `int` | `80` | Monte Carlo draws when `uncertainty=True`. |
@@ -49,6 +53,22 @@ Run a regional Type I + Type SAM impact shock.
 | `environment` | `bool` | `True` | Include US EPA USEEIO v1.3.0 CO2e footprint. |
 
 Returns `ShockResult`.
+
+### 1.2a `contribution(fips, sectors, rpc_method="gravity", *, flq_delta=0.25, include_environment=True, top_n=15) -> ContributionResult`
+
+Run exact Hypothetical Extraction Method (HEM) / Modified-SAM industry contribution with zero own-sector or within-cluster double-counting.
+
+### 1.2b `lifecycle(preset_or_request, apply_crowding_out=None, *, fips=None, rpc_method=None, discount_rate=None, unemployment_rate=None, include_environment=None) -> LifecycleResult`
+
+Simulate a multi-year CapEx → OpEx capital project lifecycle with real social NPV (OMB Circular A-4 default `3.5%`) and optional CGE-Lite supply constraints. Built-in presets: `ai_datacenter_10yr`, `triangle_biomanufacturing_10yr`.
+
+### 1.2c `margin_split(sector_code, demand_channel="auto") -> MarginSplit`
+
+Return the BEA 2017 Benchmark purchaser-to-producer price margin split (producer, wholesale, retail, and 5 freight modes) for a BEA 402 sector.
+
+### 1.2d `states() / list_states() -> list[str]` & `counties(state=None) / list_counties(state=None) -> list[dict[str, Any]]`
+
+Discover built states (e.g., `['CA', 'DC', 'NC', 'NY', 'TN', 'TX']`) and county macro catalogs. Also exposes `list_lifecycle_presets() -> dict[str, dict[str, Any]]`.
 
 ### 1.3 `parse(prompt: str) -> dict[str, Any]`
 
@@ -103,16 +123,21 @@ served at `/docs`, ReDoc at `/redoc`, and the schema at `/openapi.json`.
 
 ### 2.1 `GET /api/v1/health`
 
-System health and data vintage summary.
+System health and data vintage summary. Returns `"status": "ok"` once federal
+artifacts are built, or `"status": "uninitialized"` with `n_sectors: 0` on a
+fresh checkout before running `opensam build --state NC`.
 
 **Response** (`application/json`):
 
 ```json
 {
   "status": "ok",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "n_sectors": 402,
-  "n_counties": 100,
+  "n_states": 6,
+  "built_states": ["CA", "DC", "NC", "NY", "TN", "TX"],
+  "n_counties": 570,
+  "us_master_counties": 3115,
   "vintages": { "bea_national_io": "BEA 2017 Benchmark (402) RAS-updated to 2025 Summary", "...": "..." }
 }
 ```
@@ -123,15 +148,18 @@ curl http://localhost:8090/api/v1/health
 
 ### 2.2 `GET /api/v1/regions`
 
-Region presets plus the full built county catalog.
+Region presets plus the full built county catalog across all built states
+(optional query parameter `?state=NC|TN|TX|CA|NY|DC|ALL`; returns `404` for
+an unbuilt state).
 
-**Response**: `{ "presets": [...], "counties": [...] }` — `presets` contains
-`triangle`, `charlotte`, `triad`, and `nc`; each `counties` entry carries FIPS,
-name, 2025 GDP/personal-income/earnings (USD, K, and M forms), 2022 employment,
+**Response**: `{ "built_states": [...], "n_states": 6, "presets": [...], "counties": [...] }` —
+`presets` includes `triangle`, `knoxville`, `nashville`, `austin`, `silicon_valley`,
+`manhattan`, `dc`, `charlotte`, `triad`, and `nc`; each `counties` entry carries
+FIPS, `state_abbr`, `lat`/`lon`, 2025 GDP/personal-income/earnings, 2022 employment,
 LODES8 retention rates, and social-insurance parameters.
 
 ```bash
-curl http://localhost:8090/api/v1/regions
+curl "http://localhost:8090/api/v1/regions?state=TX"
 ```
 
 ### 2.3 `GET /api/v1/sectors`
@@ -169,17 +197,34 @@ Run a single-sector regional impact shock. Body is a `ShockRequest`
 | `mc_draws` | `int` | `80` | In `[20, 500]`. |
 | `include_paths` | `bool` | `True` | — |
 | `include_environment` | `bool` | `True` | — |
+| `price_basis` | `"producer" \| "purchaser"` | `"producer"` | Auto-unmargins purchaser-price output shocks via BEA 2017 tables. |
+| `demand_channel` | `"auto" \| "pce" \| "equipment"` | `"auto"` | BEA final-demand margin channel. |
+| `apply_crowding_out` | `bool` | `False` | Apply CGE-Lite labor-market crowding-out bounds. |
+| `unemployment_rate` | `float` | `0.038` | In `(0, 0.5)`. |
 
 **Response**: `ShockResult` (`direct`, `indirect`, `induced`, `total`
 `ImpactBreakdown`s; Type I/Type SAM multipliers; `fiscal`, `environment`,
 `uncertainty`, `supply_chain_paths`, `rpc_comparison`, `top_sectors`,
-`mrio_spillovers`, `data_vintages`).
+`mrio_spillovers`, `data_vintages`, `price_basis`, `margin_applied`,
+`supply_constrained`).
 
 ```bash
 curl -X POST http://localhost:8090/api/v1/shock \
   -H "Content-Type: application/json" \
   -d '{"fips":["37183"],"sector_code":"541511","shock_type":"output","amount":100000000,"rpc_method":"gravity","include_uncertainty":true}'
 ```
+
+### 2.4a `POST /api/v1/contribution`
+
+Exact HEM / Modified-SAM industry contribution analysis (`ContributionRequest` -> `ContributionResult`). Body fields: `fips` (`list[str]`), `sector_codes` (`list[str]`), `rpc_method` (default `"gravity"`), `flq_delta` (`0.25`), `include_environment` (`True`), `top_n` (`15`, in `[1, 100]`).
+
+### 2.4b `GET /api/v1/lifecycle/presets` & `POST /api/v1/lifecycle`
+
+List built-in multi-year lifecycle presets (`ai_datacenter_10yr`, `triangle_biomanufacturing_10yr`) and run either a preset (`preset_id`) or custom `LifecycleRequest` (`request`) with optional `fips`, `rpc_method`, `discount_rate` (default `0.035`), `apply_crowding_out` (default `True`), `unemployment_rate` (default `0.038`), and `include_environment` overrides. Returns `LifecycleResult`.
+
+### 2.4c `GET /api/v1/margins/{sector_code}`
+
+Return BEA 2017 Benchmark purchaser-to-producer margin split (`MarginSplit`) for a BEA 402 sector. Optional query parameter: `?demand_channel=auto|pce|equipment`. Returns `404` for an unknown sector code.
 
 ### 2.5 `GET /api/v1/audit/{fips}`
 
@@ -285,14 +330,54 @@ accepts an abbreviation, FIPS, or name.
 
 ```bash
 opensam shock --fips 37183 --sector 541511 --output 100000000 --rpc gravity \
+              --price-basis producer --demand-channel auto \
+              --crowding-out --unemployment 0.038 \
               --mrio 37063,37135 --uq [--mc-draws 80] [--paths] [--env] \
               [--json result.json | --json -]
 ```
 
 Run a regional Type I + Type SAM impact simulation. Exactly one of `--output`,
 `--employment`, or `--labor-income` is required. Flags: `--flq-delta`,
-`--uq/--no-uq`, `--mc-draws`, `--paths/--no-paths`, `--env/--no-env`,
-`--json` (path or `-` for stdout).
+`--price-basis`, `--demand-channel`, `--crowding-out/--no-crowding-out`,
+`--unemployment`, `--uq/--no-uq`, `--mc-draws`, `--paths/--no-paths`,
+`--env/--no-env`, `--json` (path or `-` for stdout).
+
+### 3.3a `opensam contribution`
+
+```bash
+opensam contribution --fips 37063 --sectors 325412,325414,541700 \
+                     [--rpc gravity] [--flq-delta 0.25] [--env/--no-env] \
+                     [--top-n 15] [--json -]
+```
+
+Run exact Hypothetical Extraction Method (HEM) industry contribution analysis.
+
+### 3.3b `opensam lifecycle`
+
+```bash
+opensam lifecycle --list-presets
+opensam lifecycle --preset ai_datacenter_10yr [--fips 48453] [--rpc gravity] \
+                  [--discount-rate 0.035] [--crowding-out/--no-crowding-out] \
+                  [--unemployment 0.038] [--env/--no-env] [--json -]
+```
+
+Simulate a multi-year CapEx → OpEx lifecycle with discounted social NPV and CGE-Lite bounds.
+
+### 3.3c `opensam margins`
+
+```bash
+opensam margins --sector 325412 [--channel auto|pce|equipment] [--json -]
+```
+
+Inspect BEA 2017 Benchmark purchaser-to-producer price margins for a BEA 402 sector.
+
+### 3.3d `opensam mcp`
+
+```bash
+opensam mcp [--list-tools]
+```
+
+Launch the MCP 2024-11-05 stdio JSON-RPC 2.0 server, or print all 10 registered tools with `--list-tools`.
 
 ### 3.4 `opensam compare-rpc`
 
@@ -342,7 +427,7 @@ Launch the FastAPI backend + Web Studio.
 ## 4. MCP Server (2024-11-05)
 
 Pure-Python Model Context Protocol stdio JSON-RPC 2.0 server, zero external MCP
-dependencies. Exposes 7 machine-typed tools and 2 resources.
+dependencies. Exposes **10** machine-typed tools and **2** resources.
 
 ### 4.1 Run
 
@@ -411,6 +496,10 @@ Monte Carlo options.
 | `mc_draws` | integer | 20–500, default 80 | no |
 | `include_paths` | boolean | default true | no |
 | `include_environment` | boolean | default true | no |
+| `price_basis` | string | `producer` \| `purchaser`, default `producer` | no |
+| `demand_channel` | string | `auto` \| `pce` \| `equipment`, default `auto` | no |
+| `apply_crowding_out` | boolean | default false | no |
+| `unemployment_rate` | number | (0.0, 0.5), default 0.038 | no |
 
 #### `run_composite_scenario`
 
@@ -451,11 +540,49 @@ Compare all 4 RPC methodologies (Gravity, FLQ, AFLQ, SLQ).
 #### `get_county_audit`
 
 Return BEA 2025 regional account reconciliation, QCEW/CBP LP-unsuppression
-diagnostics, and LODES8 2024 commuting retention for a county/state FIPS.
+diagnostics, and LODES8 2024 commuting retention for a county/state FIPS across
+all built states (CA, DC, NC, NY, TN, TX).
 
 | Param | Type | Constraints | Required |
 | :--- | :--- | :--- | :--- |
 | `fips` | string | 5-digit county/state FIPS | yes |
+
+#### `run_industry_contribution`
+
+Run exact HEM / Modified-SAM industry contribution analysis with zero double-counting.
+
+| Param | Type | Constraints | Required |
+| :--- | :--- | :--- | :--- |
+| `fips` | array[string] | minItems 1 | yes |
+| `sector_codes` | array[string] | minItems 1 | yes |
+| `rpc_method` | string | `gravity` \| `flq` \| `aflq` \| `slq`, default `gravity` | no |
+| `flq_delta` | number | (0, 1), default 0.25 | no |
+| `include_environment` | boolean | default true | no |
+| `top_n` | integer | 1–50, default 15 | no |
+
+#### `run_lifecycle_scenario`
+
+Run a multi-year CapEx → OpEx project lifecycle simulation with NPV and CGE-Lite bounds.
+
+| Param | Type | Constraints | Required |
+| :--- | :--- | :--- | :--- |
+| `preset_id` | string | `ai_datacenter_10yr` \| `triangle_biomanufacturing_10yr` | no |
+| `request` | object | Custom `LifecycleRequest` (mutually exclusive with `preset_id`) | no |
+| `fips` | array[string] | optional FIPS override | no |
+| `rpc_method` | string | `gravity` \| `flq` \| `aflq` \| `slq` | no |
+| `discount_rate` | number | [0.0, 0.25], default 0.035 | no |
+| `apply_crowding_out` | boolean | default true | no |
+| `unemployment_rate` | number | [0.005, 0.35], default 0.038 | no |
+| `include_environment` | boolean | default true | no |
+
+#### `get_bea_margin_split`
+
+Return the exact BEA 2017 Benchmark purchaser-to-producer margin split for any BEA 402 industry.
+
+| Param | Type | Constraints | Required |
+| :--- | :--- | :--- | :--- |
+| `sector_code` | string | BEA 402 detail code | yes |
+| `demand_channel` | string | `auto` \| `pce` \| `equipment`, default `auto` | no |
 
 ### 4.4 Resources
 

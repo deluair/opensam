@@ -380,6 +380,11 @@ def _load_unsuppress_report(state_abbr: str = "NC") -> dict[str, Any]:
 
 @lru_cache(maxsize=1)
 def _load_sectors_catalog() -> list[dict[str, Any]]:
+    if not NATIONAL_SECTORS_PARQUET.exists():
+        raise FileNotFoundError(
+            f"National sectors catalog missing ({NATIONAL_SECTORS_PARQUET}). "
+            "Run `uv run opensam build --state NC` first."
+        )
     cols = [
         "code",
         "name",
@@ -458,6 +463,13 @@ def _load_counties_catalog() -> list[dict[str, Any]]:
         "lodes_total_workplace_jobs",
     ]
     registry = _load_state_registry()
+    if not registry:
+        return []
+    if not COUNTY_GEO_PARQUET.exists():
+        raise FileNotFoundError(
+            f"US county geography artifact missing ({COUNTY_GEO_PARQUET}). "
+            "Run `uv run opensam build --state NC` first."
+        )
     geo_path = _sql_path(COUNTY_GEO_PARQUET)
 
     con = duckdb.connect()
@@ -861,6 +873,18 @@ def create_app() -> FastAPI:
 
     @application.get("/api/v1/health", tags=["System"])
     def get_health() -> dict[str, Any]:
+        if not NATIONAL_SECTORS_PARQUET.exists():
+            return {
+                "status": "uninitialized",
+                "version": __version__,
+                "n_sectors": 0,
+                "n_states": 0,
+                "built_states": [],
+                "n_counties": 0,
+                "us_master_counties": 0,
+                "vintages": _load_vintages(),
+                "message": "Federal data artifacts not built yet. Run `uv run opensam build --state NC`.",
+            }
         sectors = _load_sectors_catalog()
         counties = _load_counties_catalog()
         built_states = sorted(_load_state_registry().keys())
@@ -889,7 +913,10 @@ def create_app() -> FastAPI:
         ] = None,
     ) -> dict[str, Any]:
         built_states = sorted(_load_state_registry().keys())
-        counties = _load_counties_catalog()
+        try:
+            counties = _load_counties_catalog()
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         presets = REGION_PRESETS
 
         if state is not None and state.strip():
@@ -926,7 +953,10 @@ def create_app() -> FastAPI:
             Query(description="Optional case-insensitive filter on BEA sector group."),
         ] = None,
     ) -> dict[str, Any]:
-        sectors = _load_sectors_catalog()
+        try:
+            sectors = _load_sectors_catalog()
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         if q:
             needle = q.strip().lower()
             sectors = [
@@ -1043,12 +1073,17 @@ def create_app() -> FastAPI:
             return get_margin_split(sector_code.strip(), demand_channel=demand_channel)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @application.get("/api/v1/audit/{fips}", tags=["Audit"])
     def get_county_audit(fips: str) -> dict[str, Any]:
-        return _build_county_audit(fips)
+        try:
+            return _build_county_audit(fips)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     # ---- AI-Age Composite Scenarios & Natural Language Endpoints ----
 
@@ -1096,12 +1131,15 @@ def create_app() -> FastAPI:
                 solver_fn=solve_shock,
                 include_environment=include_env,
             )
-        except (KeyError, ValueError) as exc:
+        except (KeyError, ValueError, FileNotFoundError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @application.post("/api/v1/nl-shock", response_model=NLShockResponse, tags=["AI Native"])
     def post_nl_shock(request: NLShockRequest) -> NLShockResponse:
-        parsed = parse_nl_scenario(request.prompt)
+        try:
+            parsed = parse_nl_scenario(request.prompt)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         selected_sector = parsed.get("selected_sector")
         region = parsed.get("region", {})
 
@@ -1128,7 +1166,7 @@ def create_app() -> FastAPI:
                     comp_res = run_composite_scenario(comp_spec, solver_fn=solve_shock)
                     result_type = "composite_scenario"
                     result_payload = comp_res.model_dump()
-            except (KeyError, ValueError) as exc:
+            except (KeyError, ValueError, FileNotFoundError) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         return NLShockResponse(

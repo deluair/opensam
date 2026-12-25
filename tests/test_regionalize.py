@@ -19,6 +19,8 @@ from opensam.engine.gravity_rpc import (
 )
 from opensam.engine.regionalize import Regionalizer, map_county_naics_to_bea402
 
+from .conftest import HAS_NC_DATA
+
 WAKE = "37183"
 DURHAM = "37063"
 ORANGE = "37135"
@@ -29,6 +31,8 @@ NC_STATE = ["37000"]
 @pytest.fixture(scope="module")
 def regionalizer() -> Regionalizer:
     """Shared Regionalizer instance (loads real processed NC & BEA 2025 artifacts once)."""
+    if not HAS_NC_DATA:
+        pytest.skip("Requires built NC county SAM artifacts (run `uv run opensam build --state NC`)")
     return Regionalizer()
 
 
@@ -77,7 +81,7 @@ def test_sector_distance_decay_tradability_tiers(regionalizer: Regionalizer) -> 
     assert np.all(np.isfinite(betas))
     assert np.all(betas > 0.0)
 
-    beta_map = dict(zip(codes, betas))
+    beta_map = dict(zip(codes, betas, strict=True))
     # High-friction local non-tradables: beta in [1.8, 2.6]
     for c in ("233210", "722110", "531HSO", "221100", "GSLGO", "GSLGE"):
         assert 1.8 <= beta_map[c] <= 2.6, f"{c} beta={beta_map[c]}"

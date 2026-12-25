@@ -617,7 +617,7 @@ def build_county_gdp_by_sector(
         # Clamp any rare negative BEA farm/mining GDP only if strictly needed?
         # Keep non-negative for SAM value-added reconciliation and rescale
         # suppressed sectors if sum drifts slightly from LC 1.
-        for lc, (n2, _) in CAGDP2_SECTOR_MAP.items():
+        for _lc, (n2, _) in CAGDP2_SECTOR_MAP.items():
             solved[n2] = max(0.0, float(solved.get(n2, 0.0)))
 
         sec_sum = sum(solved.values())

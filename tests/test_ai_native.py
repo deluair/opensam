@@ -4,7 +4,7 @@ Covers:
   1. Verification of ALL BEA 402 sector codes and county FIPS in SCENARIO_PRESETS
      and DOMAIN_SYNONYMS directly against processed parquet artifacts on disk.
   2. Deterministic NL parser accuracy across 7 realistic economic prompts.
-  3. MCP 2024-11-05 JSON-RPC 2.0 protocol lifecycle, all 7 tools, 2 resources,
+  3. MCP 2024-11-05 JSON-RPC 2.0 protocol lifecycle, all 10 tools, 2 resources,
      stdio transport, and error handling.
   4. Signed linear superposition math in run_composite_scenario (including
      negative legs, exact additivity, and exact net-zero cancellation).
@@ -45,6 +45,8 @@ from opensam.schemas import (
     ShockRequest,
     ShockResult,
 )
+
+from .conftest import requires_national_io, requires_nc_data
 
 # ---------------------------------------------------------------------------
 # Deterministic Exact-Linear Stub Solver for Superposition & MCP Tool Tests
@@ -269,6 +271,7 @@ def _load_valid_nc_fips() -> set[str]:
         con.close()
 
 
+@requires_nc_data
 def test_all_scenario_preset_sector_codes_and_fips_exist_in_parquet() -> None:
     valid_codes = _load_valid_bea_codes()
     valid_fips = _load_valid_nc_fips()
@@ -309,6 +312,7 @@ def test_all_scenario_preset_sector_codes_and_fips_exist_in_parquet() -> None:
     assert any(leg.amount > 0 for leg in reallocation.legs)
 
 
+@requires_national_io
 def test_all_domain_synonym_codes_exist_in_parquet() -> None:
     valid_codes = _load_valid_bea_codes()
     for phrase, targets in DOMAIN_SYNONYMS.items():
@@ -324,6 +328,7 @@ def test_all_domain_synonym_codes_exist_in_parquet() -> None:
 # ---------------------------------------------------------------------------
 
 
+@requires_nc_data
 @pytest.mark.parametrize(
     ("prompt", "exp_fips", "exp_sector", "exp_type", "exp_amount", "exp_rpc", "exp_mrio", "exp_uq"),
     [
@@ -438,6 +443,7 @@ def test_parse_nl_scenario_realistic_prompts(
         assert comp.legs[0].amount == pytest.approx(exp_amount)
 
 
+@requires_nc_data
 def test_parse_nl_scenario_durham_triangle_mrio_peers_and_preset_hint() -> None:
     out = parse_nl_scenario("$250M biotech expansion in Durham with Triangle spillovers")
     assert out["region"]["fips"] == ["37063"]
@@ -601,6 +607,7 @@ def test_mcp_lifecycle_initialize_ping_and_notifications() -> None:
     assert ping == {"jsonrpc": "2.0", "id": 2, "result": {}}
 
 
+@requires_nc_data
 def test_mcp_tools_list_and_non_solver_tools() -> None:
     listed = handle_jsonrpc_message({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
     assert listed is not None
@@ -696,6 +703,7 @@ def test_mcp_solver_tools_with_injected_solver() -> None:
     assert cmp_data["spread"]["slq_minus_gravity"] > 0.0
 
 
+@requires_nc_data
 def test_mcp_resources_and_stdio_loop() -> None:
     rlist = handle_jsonrpc_message({"jsonrpc": "2.0", "id": 10, "method": "resources/list"})
     assert rlist is not None

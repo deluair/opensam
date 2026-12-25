@@ -21,6 +21,10 @@ from opensam import (
 )
 from opensam.engine.regionalize import Regionalizer
 
+from .conftest import requires_multistate_data
+
+pytestmark = requires_multistate_data
+
 FLAGSHIP_COUNTIES: dict[str, tuple[str, str, bool]] = {
     # state_abbr: (fips, expected_name_substr, has_state_iit)
     "NC": ("37183", "Wake", True),

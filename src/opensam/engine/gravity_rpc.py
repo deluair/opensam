@@ -217,7 +217,7 @@ def sector_distance_decay(
             f"sector_codes length ({len(sector_codes)}) != sector_groups length ({len(sector_groups)})"
         )
     return np.array(
-        [_single_sector_beta(c, g) for c, g in zip(sector_codes, sector_groups)],
+        [_single_sector_beta(c, g) for c, g in zip(sector_codes, sector_groups, strict=True)],
         dtype=np.float64,
     )
 

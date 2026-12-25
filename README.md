@@ -28,6 +28,14 @@ OpenSAM is a transparent, reproducible, MIT-licensed regional economic impact mo
 
 Full mathematical derivations and reconciliation proofs are documented in [docs/METHODOLOGY.md](docs/METHODOLOGY.md).
 
+```mermaid
+flowchart LR
+    A["Public Federal Accounts (BEA I-O and Regional, BLS QCEW, Census CBP/LODES8/ACS, EPA v1.3.0)"] --> B["Ingest and Reconciliation (2025 402-Sector RAS + EFSY HiGHS LP Unsuppression)"]
+    B --> C["Regionalizer and 411x411 SAM (Gravity/FLQ/AFLQ/SLQ + 9 ACS Brackets + LODES8)"]
+    C --> D["Coupled Engines (MRIO, HEM, Lifecycle NPV, CGE-Lite, BEA Margins, Fiscal, CO2e, SPA, MC UQ)"]
+    D --> E["User and Agent Surfaces (Python SDK, 12-Command CLI, FastAPI + Web Studio 2.0, 10-Tool MCP)"]
+```
+
 1. **National 402-Sector Core (2017 Benchmark -> 2025 RAS)**: Constructs the BEA 2017 Benchmark Detail Make/Use tables (After Redefinitions, Producers' Prices, 402 industries), strips imports using BEA Import Matrices to isolate domestic technical coefficients $A_{\text{dom}}$, and RAS-balances the system to BEA 2025 Annual Summary accounts (US Gross Output `$52.80T`, US GDP `$30.86T`, spectral radius $\rho(A_{\text{dom}}) = 0.4641$, Leontief identity max error $4.77 \times 10^{-15}$).
 2. **EFSY HiGHS Linear Programming Unsuppression**: Fuses BLS QCEW 2025 annual averages with Census CBP 2023 county NAICS hierarchies and solves the Isserman–Westervelt / Eckert–Fort–Schott–Yang (EFSY) minimum-deviation LP via SciPy HiGHS. Across all 100 North Carolina counties: `0` bounds violations, `99.99%` mean QCEW employment reconciliation, `100.00%` mean CBP reconciliation, and `100.00%` county labor-income reconciliation to BEA `CAINC5N` 2025.
 3. **Multi-Method Regionalization (RPCs)**: Estimates Regional Purchase Coefficients via Doubly-Constrained Gravity (default, capturing simultaneous cross-hauling), Flegg Location Quotient (FLQ), Augmented FLQ (AFLQ), and Simple LQ (SLQ), returning all four methods side by side on every shock.
@@ -37,7 +45,7 @@ Full mathematical derivations and reconciliation proofs are documented in [docs/
 7. **Suppression-Calibrated Monte Carlo UQ**: Jointly perturbs gravity distance-decay friction $\beta_c$, county LP-suppression-scaled RPC uncertainty, and household MPCs to report 90% confidence intervals (`P05`, `P50`, `P95`) for multipliers, output, and employment.
 8. **51-Jurisdiction Fiscal Engine**: Computes Federal (personal income, FICA payroll, corporate/TOPI), State (income, sales/excise, other TOPI across all 50 states + DC), and Local (property/local sales) tax revenues grounded in Tax Foundation 2025, BEA `CAINC5N` 2025, and IRS SOI 2024.
 9. **US EPA USEEIO v1.3.0 Carbon Satellite**: Maps NAICS-2017 Supply Chain GHG Emission Factors to BEA 402 sectors (GDP-deflated to 2025 USD) to report Scope 1 direct and Scope 2/3 upstream/induced metric tons of CO2e.
-10. **AI-Native Layer**: Zero-dependency Python MCP 2024-11-05 stdio server (`7` tools, `2` resources), deterministic TF-IDF + synonym NL-to-BEA/FIPS parser (no LLM hallucinations), signed linear superposition for multi-sector/net-counterfactual scenarios (CapEx, OpEx, layoffs, AI labor reallocation), `/llms.txt`, and `agents/SKILL.md`.
+10. **AI-Native Layer**: Zero-dependency Python MCP 2024-11-05 stdio server (`10` tools, `2` resources), deterministic TF-IDF + synonym NL-to-BEA/FIPS parser (no LLM hallucinations), signed linear superposition for multi-sector/net-counterfactual scenarios (CapEx, OpEx, layoffs, AI labor reallocation), `/llms.txt`, and `agents/SKILL.md`.
 
 ---
 
@@ -115,7 +123,7 @@ uv sync
 
 ### 2. Build or Fetch Any US State
 
-North Carolina (`NC`, 100 counties + statewide) ships ready to build or run from cached processed Parquet/NPZ accounts. Fetch and build any other US state on demand directly from official BEA, BLS QCEW, and US Census APIs:
+Processed federal datasets under `data/raw/` and `data/processed/` are gitignored and generated locally from official BEA, BLS QCEW, US Census, and US EPA releases. Build the national 402-sector core plus North Carolina, fetch any other state on demand, or build the 6-state flagship bundle (`CA`, `DC`, `NC`, `NY`, `TN`, `TX`) plus the 3,115-county US master index:
 
 ```bash
 # Build national 402-sector 2025 I-O core + North Carolina (100 counties)
@@ -124,7 +132,13 @@ uv run opensam build --state NC
 # Fetch & build any other US state (e.g., Tennessee with QCEW fusion for Knox County 47093)
 uv run opensam fetch --state TN --counties 47093
 
-# Run the automated 3-gate scientific validation & reconciliation suite
+# Or build all 6 flagship states (CA, DC, NC, NY, TN, TX) + 3,115-county US master index
+uv run python scripts/build_multistate.py
+
+# Run local CI parity checks (lint, JS syntax, tests, conditional 3-gate validation, hygiene)
+bash scripts/verify.sh
+
+# Run the automated 3-gate scientific validation & reconciliation suite directly
 uv run opensam validate --report VALIDATION_REPORT.md
 ```
 
@@ -151,8 +165,15 @@ lc = sam.lifecycle("ai_datacenter_10yr")
 uv run opensam sectors --query "biotech"
 uv run opensam counties --state NC
 
-# Run a regional SAM shock with MRIO spillovers and Monte Carlo 90% CI
+# Run a regional SAM shock with MRIO spillovers, purchaser margining, CGE-Lite, and Monte Carlo 90% CI
 uv run opensam shock --fips 37183 --sector 541511 --output 100000000 --rpc gravity --mrio 37063,37135 --uq
+uv run opensam shock --fips 48453 --sector 325412 --output 50000000 --price-basis purchaser --crowding-out --unemployment 0.035
+
+# Run v0.2.0 HEM contribution, 10-year lifecycle NPV, BEA margin split & MCP tool inspection
+uv run opensam contribution --fips 37063 --sectors 325412,325414,541700
+uv run opensam lifecycle --preset ai_datacenter_10yr --fips 37183 --discount-rate 0.035
+uv run opensam margins --sector 325412 --channel pce
+uv run opensam mcp --list-tools
 
 # Compare Gravity, FLQ, AFLQ, and SLQ side-by-side
 uv run opensam compare-rpc --fips 37183 --sector 325412 --output 100000000
@@ -166,10 +187,13 @@ uv run opensam serve --host 127.0.0.1 --port 8090
 
 Open `http://127.0.0.1:8090` for the interactive Web Studio, `http://127.0.0.1:8090/docs` for interactive OpenAPI Swagger documentation, or query the REST endpoints directly:
 
-- `GET /api/v1/health` — Engine status, sector/county counts, and federal data vintages
-- `GET /api/v1/regions` — Region presets and built counties with 2025 BEA GDP & LODES8 retention
+- `GET /api/v1/health` — Engine status (`ok` or `uninitialized` prior to data build), sector/state/county counts, and federal data vintages
+- `GET /api/v1/regions` — Region presets and built counties with 2025 BEA GDP & LODES8 retention (supports `?state=TX` or `?state=ALL`)
 - `GET /api/v1/sectors` — Full 402-industry BEA catalog (`?q=` and `?group=` search filters)
-- `POST /api/v1/shock` — Full Type I + Type SAM + Fiscal + EPA CO2e + SPA + MRIO + 90% CI solve
+- `POST /api/v1/shock` — Full Type I + Type SAM + Fiscal + EPA CO2e + SPA + MRIO + 90% CI + BEA margining + CGE-Lite solve
+- `POST /api/v1/contribution` — Exact Hypothetical Extraction Method (HEM) industry contribution (zero own-sector double-counting)
+- `GET /api/v1/lifecycle/presets` & `POST /api/v1/lifecycle` — Built-in or custom multi-year CapEx → OpEx lifecycle NPV with CGE-Lite bounds
+- `GET /api/v1/margins/{sector_code}` — BEA 2017 purchaser-to-producer wholesale/retail/freight margin split (`?demand_channel=auto|pce|equipment`)
 - `GET /api/v1/audit/{fips}` — BEA 2025 controls, HiGHS LP unsuppression diagnostics, top LODES8 commuting partners, and 9-bracket ACS5 households
 - `GET /api/v1/scenarios` & `POST /api/v1/scenarios/{scenario_id}` — List and run signed multi-sector AI-era & policy presets
 - `POST /api/v1/nl-shock` — Deterministic NL-to-BEA/FIPS parsing and execution
@@ -191,6 +215,17 @@ OpenSAM includes a pure-Python MCP 2024-11-05 stdio JSON-RPC 2.0 server (`python
 ```
 
 AI agents can also ingest [llms.txt](llms.txt) (or `GET /llms.txt`) and [agents/SKILL.md](agents/SKILL.md) for zero-hallucination BEA 402 code lookup, CapEx/OpEx separation rules, and signed counterfactual workflows.
+
+---
+
+## Honest Limitations & Scope
+
+- **Local Federal Data Build Required**: Because processed federal Parquet/NPZ accounts under `data/` are gitignored, a fresh clone runs offline unit/protocol tests immediately (`bash scripts/verify.sh`), while full regional shock/validation runs require building at least one state via `uv run opensam build --state NC` (or `opensam fetch --state XX`).
+- **Fixed-Price Leontief Core + Stylized CGE-Lite**: Base Type I / Type SAM multipliers assume fixed technical input proportions and constant relative prices. Enabling `crowding_out=True` applies a closed-form Bartik (2012) / Partridge–Rickman (2010) labor-market and capital-utilization displacement adjustment (`phi` in `[0, 0.65]`), not a full dynamic general-equilibrium price-clearing CGE model.
+- **2017 Detail Technology Structure Updated via 2025 Summary RAS**: Output, value added, compensation, PCE, and QCEW employment reflect 2025 accounts, while intra-summary 402-sector technical ratios inherit BEA's latest published 2017 Detail Benchmark until BEA releases the 2022 Detail Benchmark.
+- **Literature-Calibrated Gravity Decay & Vintage Lag**: Commodity distance-decay parameters $\beta_i$ follow peer-reviewed tradability tiers rather than micro-level CFS shipment estimation; county proprietor employment ratios use BEA `CAEMP25N` (2022 latest vintage) paired with 2025 `CAINC5N` proprietors' income; EPA USEEIO v1.3.0 emission factors (`2022 USD`) are GDP-deflated to `2025 USD` (`1.085`).
+
+See [docs/API_REFERENCE.md](docs/API_REFERENCE.md), [docs/METHODOLOGY.md](docs/METHODOLOGY.md), and [VALIDATION_REPORT.md](VALIDATION_REPORT.md) for complete reference contracts and audit tables.
 
 ---
 

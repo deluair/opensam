@@ -470,6 +470,11 @@ _CROWDING_OUT_TRIGGERS = (
 
 
 def _read_parquet_rows(path: Path, columns: list[str]) -> list[dict[str, Any]]:
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Required OpenSAM processed artifact missing: {path}. "
+            "Run `uv run opensam build --state NC` first."
+        )
     con = duckdb.connect()
     try:
         cols_sql = ", ".join(columns)

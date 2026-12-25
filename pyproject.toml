@@ -39,3 +39,20 @@ packages = ["src/opensam"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+markers = [
+    "requires_data: requires built national + NC federal data artifacts under data/processed/",
+    "requires_multistate: requires all 6 flagship states + US master index under data/processed/",
+    "requires_raw_data: requires downloaded raw federal source files under data/raw/",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["opensam"]

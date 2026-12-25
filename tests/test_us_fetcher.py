@@ -53,6 +53,8 @@ from opensam.validation.benchmark import (
     run_validation_suite,
 )
 
+from .conftest import requires_national_io, requires_nc_and_epa, requires_nc_data
+
 runner = CliRunner()
 
 
@@ -120,6 +122,7 @@ def test_nc_artifact_paths_match_canonical_schemas() -> None:
     assert tn_paths["commuting"].name == "county_commuting_tn_2024.parquet"
 
 
+@requires_nc_data
 def test_list_built_states_detects_nc() -> None:
     built = list_built_states()
     assert "NC" in built
@@ -203,6 +206,7 @@ def test_lodes8_and_qcew_and_static_urls() -> None:
 # ---------------------------------------------------------------------------
 
 
+@requires_national_io
 def test_gate1_national_io_passes() -> None:
     checks, meta = run_gate1_national_io()
     assert len(checks) == 6
@@ -214,6 +218,7 @@ def test_gate1_national_io_passes() -> None:
     assert 0.0 < meta["spectral_radius"] < 1.0
 
 
+@requires_nc_data
 def test_gate2_county_reconciliation_passes() -> None:
     checks, rec_rows = run_gate2_county_reconciliation()
     assert len(checks) == 5
@@ -391,6 +396,7 @@ def _stub_regional_solver(req: ShockRequest) -> ShockResult:
     )
 
 
+@requires_nc_data
 def test_gate3_and_markdown_report_with_stub_solver(tmp_path: Path) -> None:
     checks, bench_rows, rpc_rows, mrio_rows = run_gate3_multipliers_and_axioms(
         solver=_stub_regional_solver
@@ -447,12 +453,14 @@ def test_cli_help_all_subcommands(args: list[str]) -> None:
     assert "Usage:" in result.output
 
 
+@requires_national_io
 def test_cli_sectors_search_software() -> None:
     result = runner.invoke(app, ["sectors", "--query", "software"])
     assert result.exit_code == 0, result.output
     assert "511200" in result.output or "Software" in result.output
 
 
+@requires_nc_data
 def test_cli_counties_lists_nc_built() -> None:
     result = runner.invoke(app, ["counties", "--state", "NC", "--limit", "5"])
     assert result.exit_code == 0, result.output
@@ -501,6 +509,7 @@ def test_cli_shock_validation_errors() -> None:
     assert res3.exit_code == 2
 
 
+@requires_nc_and_epa
 def test_cli_validate_writes_report(tmp_path: Path) -> None:
     md_out = tmp_path / "VALIDATION_REPORT.md"
     json_out = tmp_path / "val.json"

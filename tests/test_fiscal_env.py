@@ -22,6 +22,8 @@ from opensam.engine.fiscal import (
 )
 from opensam.schemas import COUNTY_MACRO_PARQUET, EPA_GHG_RAW_CSV
 
+from .conftest import requires_epa_data, requires_epa_raw, requires_nc_data
+
 # Representative $100M total output regional SAM shock (US/NC-like macro shares)
 SAMPLE_SHOCK = {
     "total_output_usd": 100_000_000.0,
@@ -91,6 +93,7 @@ def test_exact_accounting_identities_across_all_51_jurisdictions() -> None:
         assert 0.15 <= va_share <= 0.29, f"{abbr} burden/VA out of range: {va_share:.4f}"
 
 
+@requires_nc_data
 def test_nc_profile_and_county_macro_social_ins_rate() -> None:
     nc_profile = get_state_tax_profile("NC")
     assert nc_profile.statutory_income_top_rate == pytest.approx(0.0425)
@@ -206,6 +209,7 @@ def test_income_progressivity_and_negative_topi_subsidy() -> None:
 # ---------------------------------------------------------------------------
 
 
+@requires_epa_raw
 def test_epa_satellite_build_coverage_and_parquet_integrity() -> None:
     assert EPA_GHG_RAW_CSV.exists()
     sat = EnvironmentSatellite(rebuild=True)
@@ -253,6 +257,7 @@ def test_epa_satellite_build_coverage_and_parquet_integrity() -> None:
     )
 
 
+@requires_epa_data
 def test_heavy_emitters_vastly_exceed_services() -> None:
     sat = EnvironmentSatellite(rebuild=False)
 
@@ -279,6 +284,7 @@ def test_heavy_emitters_vastly_exceed_services() -> None:
     assert electric_power > 10.0 * legal
 
 
+@requires_epa_data
 def test_zero_double_counting_and_exact_decomposition() -> None:
     sat = EnvironmentSatellite(rebuild=False)
     shock_usd = 10_000_000.0  # $10M direct output shock
