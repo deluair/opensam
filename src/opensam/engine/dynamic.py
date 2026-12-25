@@ -195,7 +195,14 @@ def _compute_supply_constraint_core(
 ) -> SupplyConstrainedResult:
     """Evaluate closed-form CGE-Lite supply constraint on any regional SAM impact breakdown."""
     config = CrowdingOutConfig.model_validate(config.model_dump())
-    reg_emp = max(float(np.maximum(regional_data.employment, 0.0).sum()), 1.0)
+    for field_name in ("output", "employment", "labor_income", "value_added"):
+        val = float(getattr(unconstrained, field_name))
+        if not math.isfinite(val):
+            raise ValueError(f"unconstrained.{field_name} must be finite, got {val!r}")
+    emp_arr = np.asarray(regional_data.employment, dtype=np.float64)
+    if not np.all(np.isfinite(emp_arr)):
+        raise ValueError("regional_data.employment must contain only finite entries.")
+    reg_emp = max(float(np.maximum(emp_arr, 0.0).sum()), 1.0)
     u = float(config.unemployment_rate)
     u_star = float(config.nairu)
     sigma = float(config.wage_elasticity_sigma)

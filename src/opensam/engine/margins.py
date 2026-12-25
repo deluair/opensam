@@ -232,11 +232,13 @@ def _to_float(val: Any) -> float:
     if val is None:
         return 0.0
     if isinstance(val, (int, float)):
-        return float(val)
+        fval = float(val)
+        return fval if math.isfinite(fval) else 0.0
     text = str(val).strip()
     if text in ("", "...", "---", "n.a.", "N/A"):
         return 0.0
-    return float(text)
+    fval = float(text)
+    return fval if math.isfinite(fval) else 0.0
 
 
 def _load_bea_use_table(
@@ -602,7 +604,8 @@ def get_margin_split(
         )
 
     index = _load_margins_index(parquet_path)
-    rec = index.get(sector_code)
+    code_key = str(sector_code).strip()
+    rec = index.get(code_key)
     if rec is None:
         raise KeyError(f"Unknown BEA 402 sector code: {sector_code!r}")
 

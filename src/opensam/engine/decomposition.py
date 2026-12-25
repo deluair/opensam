@@ -336,6 +336,8 @@ def _interp_rpc_grid(
     grid_rpcs: np.ndarray,
 ) -> np.ndarray:
     """Fast piecewise-linear interpolation of length-402 RPC vector across beta_scale grid."""
+    if not math.isfinite(beta_val):
+        raise ValueError(f"beta_val must be finite, got {beta_val!r}")
     if beta_val <= grid_betas[0]:
         return grid_rpcs[0]
     if beta_val >= grid_betas[-1]:
@@ -382,6 +384,19 @@ def run_monte_carlo_uq(
     rng = np.random.default_rng(seed)
     n = len(model.codes)
     eye = np.eye(n, dtype=np.float64)
+
+    eff_row = np.asarray(eff_consumption_row, dtype=np.float64)
+    if eff_row.shape != (n,) or not np.all(np.isfinite(eff_row)):
+        raise ValueError(
+            f"eff_consumption_row must be finite with shape ({n},), got {eff_row.shape}."
+        )
+    if direct_output_vec is None:
+        if not (0 <= int(direct_idx) < n):
+            raise ValueError(f"direct_idx {direct_idx} out of range for {n} sectors.")
+        if not math.isfinite(direct_output_usd) or direct_output_usd <= 0.0:
+            raise ValueError(
+                f"direct_output_usd must be finite and strictly positive, got {direct_output_usd!r}"
+            )
 
     # 1. Determine region's exact pre-LP suppression share
     smap = suppression_shares if suppression_shares is not None else load_county_suppression_shares()
@@ -480,11 +495,18 @@ def run_monte_carlo_uq(
 
         a_reg_d = rpc_d[:, None] * a_dom
         c_reg_d = rpc_d * pce_shares
-        p_d = float(mpc_draws[d]) * eff_consumption_row
+        p_d = float(mpc_draws[d]) * eff_row
 
         # Single 402x402 solve against 2 RHS columns: [y_vec, c_reg_d]
         rhs = np.column_stack((y_vec, c_reg_d))
-        sol = np.linalg.solve(eye - a_reg_d, rhs)
+        try:
+            sol = np.linalg.solve(eye - a_reg_d, rhs)
+        except np.linalg.LinAlgError as exc:
+            raise ValueError(
+                f"Monte Carlo draw {d} produced a singular regional I-O matrix."
+            ) from exc
+        if not np.all(np.isfinite(sol)):
+            raise ValueError(f"Monte Carlo draw {d} produced non-finite Leontief outputs.")
         x_i = np.maximum(sol[:, 0], 0.0)
         u_c = np.maximum(sol[:, 1], 0.0)
 

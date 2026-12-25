@@ -578,8 +578,23 @@ def _load_counties_catalog() -> list[dict[str, Any]]:
     return counties
 
 
+def _normalize_api_fips_list(fips_raw: list[str], field_name: str = "fips") -> list[str]:
+    cleaned: list[str] = []
+    for item in fips_raw:
+        s = str(item).strip()
+        if not s or not s.isdigit() or len(s) > 5:
+            raise ValueError(f"Invalid 5-digit FIPS code in '{field_name}': {item!r}")
+        cleaned.append(s.zfill(5))
+    if not cleaned:
+        raise ValueError(f"'{field_name}' must contain at least one 5-digit FIPS code.")
+    return list(dict.fromkeys(cleaned))
+
+
 def _build_county_audit(fips_raw: str) -> dict[str, Any]:
-    fips = str(fips_raw).strip().zfill(5)
+    raw_s = str(fips_raw).strip()
+    if not raw_s or not raw_s.isdigit() or len(raw_s) > 5:
+        raise HTTPException(status_code=404, detail=f"County or state FIPS '{fips_raw}' not found.")
+    fips = raw_s.zfill(5)
     counties_by_fips = {c["fips"]: c for c in _load_counties_catalog()}
     macro = counties_by_fips.get(fips)
     if macro is None:
@@ -989,8 +1004,10 @@ def create_app() -> FastAPI:
     )
     def post_contribution(body: ContributionRequest) -> ContributionResult:
         try:
-            fips_list = [str(f).strip().zfill(5) for f in body.fips]
-            sector_list = [str(s).strip() for s in body.sector_codes]
+            fips_list = _normalize_api_fips_list(body.fips, "fips")
+            sector_list = [str(s).strip() for s in body.sector_codes if str(s).strip()]
+            if not sector_list:
+                raise ValueError("'sector_codes' must contain at least one non-empty BEA 402 code.")
             return run_industry_contribution(
                 fips=fips_list,
                 sector_codes=sector_list,
@@ -1040,22 +1057,22 @@ def create_app() -> FastAPI:
             assert body.request is not None
             spec = body.request.model_copy(deep=True)
 
-        if body.fips:
-            spec.fips = [str(f).strip().zfill(5) for f in body.fips]
-        if body.rpc_method is not None:
-            spec.rpc_method = body.rpc_method
-        if "discount_rate" in body.model_fields_set:
-            spec.discount_rate = float(body.discount_rate)
-        if "apply_crowding_out" in body.model_fields_set:
-            spec.include_supply_constraint = bool(body.apply_crowding_out)
-        if "unemployment_rate" in body.model_fields_set:
-            cfg_data = spec.crowding_out_config.model_dump()
-            cfg_data["unemployment_rate"] = float(body.unemployment_rate)
-            spec.crowding_out_config = CrowdingOutConfig.model_validate(cfg_data)
-        if body.include_environment is not None:
-            spec.include_environment = bool(body.include_environment)
-
         try:
+            if body.fips is not None:
+                spec.fips = _normalize_api_fips_list(body.fips, "fips")
+            if body.rpc_method is not None:
+                spec.rpc_method = body.rpc_method
+            if "discount_rate" in body.model_fields_set:
+                spec.discount_rate = float(body.discount_rate)
+            if "apply_crowding_out" in body.model_fields_set:
+                spec.include_supply_constraint = bool(body.apply_crowding_out)
+            if "unemployment_rate" in body.model_fields_set:
+                cfg_data = spec.crowding_out_config.model_dump()
+                cfg_data["unemployment_rate"] = float(body.unemployment_rate)
+                spec.crowding_out_config = CrowdingOutConfig.model_validate(cfg_data)
+            if body.include_environment is not None:
+                spec.include_environment = bool(body.include_environment)
+
             spec = LifecycleRequest.model_validate(spec.model_dump())
             return run_lifecycle_scenario(spec)
         except (KeyError, ValueError, FileNotFoundError) as exc:
@@ -1116,20 +1133,21 @@ def create_app() -> FastAPI:
             )
         scenario = get_scenario_preset(scenario_id)
         include_env = True
-        if overrides is not None:
-            if overrides.fips:
-                scenario.fips = [str(f).strip().zfill(5) for f in overrides.fips]
-            if overrides.mrio_fips is not None:
-                scenario.mrio_fips = [
-                    str(f).strip().zfill(5)
-                    for f in overrides.mrio_fips
-                    if str(f).strip().zfill(5) not in scenario.fips
-                ]
-            if overrides.rpc_method is not None:
-                scenario.rpc_method = overrides.rpc_method
-            include_env = overrides.include_environment
-
         try:
+            if overrides is not None:
+                if overrides.fips is not None:
+                    scenario.fips = _normalize_api_fips_list(overrides.fips, "fips")
+                if overrides.mrio_fips is not None:
+                    mrio_clean = (
+                        _normalize_api_fips_list(overrides.mrio_fips, "mrio_fips")
+                        if overrides.mrio_fips
+                        else []
+                    )
+                    scenario.mrio_fips = [f for f in mrio_clean if f not in set(scenario.fips)]
+                if overrides.rpc_method is not None:
+                    scenario.rpc_method = overrides.rpc_method
+                include_env = overrides.include_environment
+
             return run_composite_scenario(
                 scenario,
                 solver_fn=solve_shock,

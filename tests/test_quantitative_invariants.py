@@ -23,12 +23,14 @@ import duckdb
 import numpy as np
 import pandas as pd
 import pytest
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from typer.testing import CliRunner
 
 from opensam.ai.mcp_server import handle_jsonrpc_message
 from opensam.ai.nl_parser import _parse_amount_and_type
 from opensam.ai.scenarios import CompositeScenario, SectorShockLeg, run_composite_scenario
+from opensam.api.server import app as fastapi_app
 from opensam.cli import app as cli_app
 from opensam.client import OpenSAM
 from opensam.engine.contribution import (
@@ -36,6 +38,7 @@ from opensam.engine.contribution import (
     compute_contribution_from_sam,
 )
 from opensam.engine.decomposition import (
+    _interp_rpc_grid,
     _path_multiplier,
     extract_supply_chain_paths,
     run_monte_carlo_uq,
@@ -45,6 +48,7 @@ from opensam.engine.dynamic import (
     LifecyclePhase,
     LifecycleRequest,
     LifecycleSectorShock,
+    _compute_supply_constraint_core,
     run_lifecycle_scenario,
 )
 from opensam.engine.environment import EnvironmentSatellite, build_epa_ghg_bea402_table
@@ -60,7 +64,7 @@ from opensam.engine.gravity_rpc import (
     sector_distance_decay,
     solve_doubly_constrained_gravity,
 )
-from opensam.engine.margins import MarginSplit
+from opensam.engine.margins import MarginSplit, _to_float, clear_margins_cache, get_margin_split
 from opensam.engine.mrio import (
     _solve_mrio_dense,
     _solve_mrio_iterative,
@@ -70,6 +74,7 @@ from opensam.engine.regionalize import (
     _spectral_radius_nonneg,
     compute_flq_matrix,
     compute_rpc_from_lq,
+    compute_slq_vector,
 )
 from opensam.engine.sam import (
     RegionalSAMEngine,
@@ -79,7 +84,7 @@ from opensam.engine.sam import (
 )
 from opensam.engine.unsuppress import solve_efsy_hierarchy_lp, unsuppress_cbp_county
 from opensam.ingest.bea_io import _ras_balance
-from opensam.schemas import ShockRequest
+from opensam.schemas import ImpactBreakdown, ShockRequest
 
 from .test_core_unit import _InMemorySAMFacade, _make_synthetic_regional_model
 
@@ -1324,3 +1329,297 @@ def test_mcp_lifecycle_and_contribution_reject_invalid_numeric_overrides() -> No
         assert "result" in resp, f"Expected structured tool error for {tool_name}: {resp}"
         assert resp["result"]["isError"] is True
         assert resp["result"]["structuredContent"]["tool"] == tool_name
+
+
+# ---------------------------------------------------------------------------
+# 22. Sequence Inputs & Non-Finite/Negative Guards in SLQ/FLQ/AFLQ
+# ---------------------------------------------------------------------------
+
+
+def test_lq_sequence_inputs_and_slq_nonfinite_negative_guards() -> None:
+    """compute_rpc_from_lq and compute_slq_vector must handle list inputs and reject NaN/shape errors."""
+    slq_list = [1.5, 0.4, 0.0]
+    supply_list = [120.0, 40.0, 0.0]
+    demand_list = [100.0, 100.0, 50.0]
+
+    for method in ("slq", "flq", "aflq"):
+        rpc_from_lists = compute_rpc_from_lq(
+            method,  # type: ignore[arg-type]
+            slq_list,  # type: ignore[arg-type]
+            supply_list,  # type: ignore[arg-type]
+            demand_list,  # type: ignore[arg-type]
+            500_000.0,
+            160_000_000.0,
+        )
+        rpc_from_arrays = compute_rpc_from_lq(
+            method,  # type: ignore[arg-type]
+            np.array(slq_list),
+            np.array(supply_list),
+            np.array(demand_list),
+            500_000.0,
+            160_000_000.0,
+        )
+        assert np.allclose(rpc_from_lists, rpc_from_arrays, atol=1e-12)
+        assert np.all((rpc_from_lists >= 0.0) & (rpc_from_lists <= 1.0))
+
+    with pytest.raises(ValueError, match="identical shapes"):
+        compute_rpc_from_lq("flq", [1.0, 0.5], [10.0], [10.0, 10.0], 100.0, 1000.0)  # type: ignore[arg-type]
+
+    # compute_slq_vector clamps negative inputs and rejects NaN / mismatched shapes
+    slq_clamped = compute_slq_vector(
+        np.array([-5.0, 100.0]),
+        np.array([0.0, 1000.0]),
+        np.array([10.0, 1000.0]),
+        np.array([100.0, 10000.0]),
+    )
+    assert slq_clamped[0] == 0.0
+    assert slq_clamped[1] > 1.0
+
+    with pytest.raises(ValueError, match="finite"):
+        compute_slq_vector(
+            np.array([float("nan"), 10.0]),
+            np.array([10.0, 10.0]),
+            np.array([10.0, 10.0]),
+            np.array([10.0, 10.0]),
+        )
+    with pytest.raises(ValueError, match="identical shapes"):
+        compute_slq_vector(
+            np.array([10.0]),
+            np.array([10.0, 10.0]),
+            np.array([10.0, 10.0]),
+            np.array([10.0, 10.0]),
+        )
+
+
+# ---------------------------------------------------------------------------
+# 23. Monte Carlo UQ & RPC Grid Interpolation Finite/Bounds Guards
+# ---------------------------------------------------------------------------
+
+
+def test_monte_carlo_uq_and_interp_reject_nonfinite_and_out_of_range() -> None:
+    """_interp_rpc_grid and run_monte_carlo_uq must reject NaN, Inf, and out-of-range indices."""
+    grid_b = np.array([0.85, 1.0, 1.15])
+    grid_r = np.array([[0.2, 0.4], [0.5, 0.6], [0.8, 0.8]])
+    with pytest.raises(ValueError, match="finite"):
+        _interp_rpc_grid(float("nan"), grid_b, grid_r)
+    with pytest.raises(ValueError, match="finite"):
+        _interp_rpc_grid(float("inf"), grid_b, grid_r)
+
+    model = _make_synthetic_regional_model(state_abbr="NC", fips="37183")
+    hh = compute_9bracket_household_closure(model)
+    dummy_reg = object()
+
+    with pytest.raises(ValueError, match="direct_output_usd"):
+        run_monte_carlo_uq(
+            dummy_reg,  # type: ignore[arg-type]
+            model,
+            direct_idx=0,
+            direct_output_usd=float("nan"),
+            eff_consumption_row=hh.eff_consumption_row,
+        )
+    with pytest.raises(ValueError, match="direct_idx"):
+        run_monte_carlo_uq(
+            dummy_reg,  # type: ignore[arg-type]
+            model,
+            direct_idx=99,
+            direct_output_usd=1e6,
+            eff_consumption_row=hh.eff_consumption_row,
+        )
+    bad_eff = hh.eff_consumption_row.copy()
+    bad_eff[0] = float("inf")
+    with pytest.raises(ValueError, match="eff_consumption_row"):
+        run_monte_carlo_uq(
+            dummy_reg,  # type: ignore[arg-type]
+            model,
+            direct_idx=0,
+            direct_output_usd=1e6,
+            eff_consumption_row=bad_eff,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 24. SAM Closure, Cache & CGE-Lite Finite & Blank-FIPS Guards
+# ---------------------------------------------------------------------------
+
+
+def test_sam_closure_cache_and_cge_lite_reject_nonfinite_and_blank_fips() -> None:
+    """Closed SAM, cache lookup, and CGE-Lite must reject NaN rates, bad FIPS, and NaN employment."""
+    base = _make_synthetic_regional_model(state_abbr="NC", fips="37183")
+
+    with pytest.raises(ValueError, match="effective_social_ins_rate"):
+        compute_9bracket_household_closure(
+            dataclasses.replace(base, effective_social_ins_rate=float("nan"))
+        )
+    with pytest.raises(ValueError, match="commuting_retention_rate"):
+        compute_9bracket_household_closure(
+            dataclasses.replace(base, commuting_retention_rate=float("nan"))
+        )
+    with pytest.raises(ValueError, match="commuting_retention_rate"):
+        compute_9bracket_household_closure(dataclasses.replace(base, commuting_retention_rate=1.5))
+
+    engine = RegionalSAMEngine(regionalizer=object(), env_satellite=object())  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Invalid county/state FIPS"):
+        engine.get_closed_sam([""])
+    with pytest.raises(ValueError, match="Invalid county/state FIPS"):
+        engine.get_closed_sam(["37abc"])
+    with pytest.raises(ValueError, match="flq_delta"):
+        engine.get_closed_sam(["37183"], flq_delta=float("nan"))
+    with pytest.raises(ValueError, match="beta_scale"):
+        engine.get_closed_sam(["37183"], beta_scale=float("nan"))
+
+    base_fiscal = estimate_fiscal_impact(50e6, 100e6, 5e6, 150e6, state_abbr="NC")
+    bad_emp = base.employment.copy()
+    bad_emp[0] = float("nan")
+    with pytest.raises(ValueError, match="employment"):
+        _compute_supply_constraint_core(
+            ImpactBreakdown(output=1e8, employment=500.0, labor_income=5e7, value_added=7e7),
+            base_fiscal,
+            dataclasses.replace(base, employment=bad_emp),
+            CrowdingOutConfig(),
+        )
+    with pytest.raises(ValueError, match="unconstrained.output"):
+        _compute_supply_constraint_core(
+            ImpactBreakdown(output=float("nan"), employment=500.0, labor_income=5e7, value_added=7e7),
+            base_fiscal,
+            base,
+            CrowdingOutConfig(),
+        )
+
+
+# ---------------------------------------------------------------------------
+# 25. NL Parser Post-Dollar Sign, Ampersand Job Modifiers & Margin Stripping
+# ---------------------------------------------------------------------------
+
+
+def test_nl_parser_post_dollar_sign_and_ampersand_jobs_and_margins_strip(tmp_path) -> None:
+    """Verify '$-250M', '500 R&D workers', margin whitespace stripping, and NaN cell handling."""
+    r_post = _parse_amount_and_type("$-250M biotech contraction in Durham")
+    assert r_post["shock_type"] == "output"
+    assert r_post["sign"] == -1
+    assert r_post["amount"] == pytest.approx(-250_000_000.0)
+    assert not r_post["amount_defaulted"]
+
+    r_rd = _parse_amount_and_type("Add 500 R&D workers in Wake County")
+    assert r_rd["shock_type"] == "employment"
+    assert r_rd["sign"] == 1
+    assert r_rd["amount"] == pytest.approx(500.0)
+    assert not r_rd["amount_defaulted"]
+
+    assert _to_float(float("nan")) == 0.0
+    assert _to_float(float("inf")) == 0.0
+
+    # Whitespace-padded sector code resolves cleanly in get_margin_split
+    pq_path = tmp_path / "margins_strip.parquet"
+    df = pd.DataFrame(
+        [
+            {
+                "code": "541511",
+                "name": "Custom computer programming services",
+                "sector_group": "Professional and Technical Services",
+                "is_margined_commodity": False,
+                "default_channel": "unmargined",
+                "producer_share": 1.0,
+                "total_margin_share": 0.0,
+                "wholesale_share": 0.0,
+                "retail_share": 0.0,
+                "rail_share": 0.0,
+                "truck_share": 0.0,
+                "water_share": 0.0,
+                "air_share": 0.0,
+                "pipeline_share": 0.0,
+                "wholesale_sector_code": "",
+                "retail_sector_code": "",
+                "has_pce_margin": False,
+                "pce_producer_share": 1.0,
+                "pce_total_margin_share": 0.0,
+                "pce_wholesale_share": 0.0,
+                "pce_retail_share": 0.0,
+                "pce_rail_share": 0.0,
+                "pce_truck_share": 0.0,
+                "pce_water_share": 0.0,
+                "pce_air_share": 0.0,
+                "pce_pipeline_share": 0.0,
+                "has_equipment_margin": False,
+                "eq_producer_share": 1.0,
+                "eq_total_margin_share": 0.0,
+                "eq_wholesale_share": 0.0,
+                "eq_retail_share": 0.0,
+                "eq_rail_share": 0.0,
+                "eq_truck_share": 0.0,
+                "eq_water_share": 0.0,
+                "eq_air_share": 0.0,
+                "eq_pipeline_share": 0.0,
+            }
+        ]
+    )
+    con = duckdb.connect()
+    try:
+        con.register("df", df)
+        con.execute(f"COPY df TO '{pq_path}' (FORMAT PARQUET)")
+    finally:
+        con.close()
+    clear_margins_cache()
+
+    split = get_margin_split("  541511  ", parquet_path=pq_path)
+    assert split.code == "541511"
+    assert split.producer_share == pytest.approx(1.0)
+
+
+# ---------------------------------------------------------------------------
+# 26. MCP & REST Strict FIPS Array / Blank-FIPS / RPC-Override Validation
+# ---------------------------------------------------------------------------
+
+
+def test_mcp_and_rest_reject_string_fips_blank_fips_and_bad_rpc_override() -> None:
+    """MCP and FastAPI must never split a string FIPS into chars or coerce '' into '00000'."""
+    mcp_bad_calls = [
+        ("compare_rpc_methods", {"fips": "37183", "sector_code": "541511"}),
+        ("run_composite_scenario", {"preset_id": "ai_datacenter_opex", "fips_override": "37183"}),
+        (
+            "run_composite_scenario",
+            {"preset_id": "ai_datacenter_opex", "rpc_method_override": "bogus_rpc"},
+        ),
+        ("run_industry_contribution", {"fips": [""], "sector_codes": ["325412"]}),
+        ("run_lifecycle_scenario", {"preset_id": "ai_datacenter_10yr", "fips": "37183"}),
+        ("get_county_audit", {"fips": ""}),
+    ]
+    for idx, (tool_name, tool_args) in enumerate(mcp_bad_calls, start=101):
+        resp = handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": idx,
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": tool_args},
+            },
+            solver_fn=lambda req, _tn=tool_name: pytest.fail(
+                f"Solver should not run for invalid {_tn}"
+            ),
+        )
+        assert resp is not None
+        assert resp["result"]["isError"] is True
+        assert resp["result"]["structuredContent"]["tool"] == tool_name
+
+    api_client = TestClient(fastapi_app)
+    r_contrib = api_client.post(
+        "/api/v1/contribution",
+        json={"fips": [""], "sector_codes": ["325412"]},
+    )
+    assert r_contrib.status_code == 400
+    assert "Invalid 5-digit FIPS" in r_contrib.json()["detail"]
+
+    r_lc = api_client.post(
+        "/api/v1/lifecycle",
+        json={"preset_id": "ai_datacenter_10yr", "fips": ["  "]},
+    )
+    assert r_lc.status_code == 400
+    assert "Invalid 5-digit FIPS" in r_lc.json()["detail"]
+
+    r_scen = api_client.post(
+        "/api/v1/scenarios/ai_datacenter_opex",
+        json={"fips": ["abc"]},
+    )
+    assert r_scen.status_code == 400
+    assert "Invalid 5-digit FIPS" in r_scen.json()["detail"]
+
+    r_audit = api_client.get("/api/v1/audit/notafips")
+    assert r_audit.status_code == 404

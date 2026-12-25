@@ -759,10 +759,26 @@ def _tool_list_regions(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _normalize_mcp_fips_list(raw: Any, field_name: str, *, allow_empty: bool = False) -> list[str]:
+    """Validate and normalize a list of 5-digit numeric FIPS codes for MCP tools."""
+    if not isinstance(raw, list):
+        raise ValueError(f"'{field_name}' must be a JSON array of 5-digit FIPS strings.")
+    if not raw and not allow_empty:
+        raise ValueError(f"'{field_name}' must be a non-empty list of 5-digit FIPS codes.")
+    cleaned: list[str] = []
+    for item in raw:
+        s = str(item).strip()
+        if not s or not s.isdigit() or len(s) > 5:
+            raise ValueError(f"Invalid 5-digit FIPS code in '{field_name}': {item!r}")
+        cleaned.append(s.zfill(5))
+    return list(dict.fromkeys(cleaned))
+
+
 def _tool_get_county_audit(args: dict[str, Any]) -> dict[str, Any]:
-    fips = str(args.get("fips", "")).strip().zfill(5)
-    if not fips or len(fips) != 5 or not fips.isdigit():
+    raw_fips = str(args.get("fips", "")).strip()
+    if not raw_fips or not raw_fips.isdigit() or len(raw_fips) > 5:
         raise ValueError(f"Invalid 5-digit FIPS code: {args.get('fips')!r}")
+    fips = raw_fips.zfill(5)
 
     state_abbr, macro_path, ind_path, report_path = _resolve_state_files_for_fips(fips)
 
@@ -933,12 +949,16 @@ def _tool_run_composite_scenario(
 
     if preset_id:
         scenario = get_scenario_preset(str(preset_id))
-        if args.get("fips_override"):
-            scenario.fips = [str(f).zfill(5) for f in args["fips_override"]]
+        if args.get("fips_override") is not None:
+            scenario.fips = _normalize_mcp_fips_list(args["fips_override"], "fips_override")
         if args.get("mrio_fips_override") is not None:
-            scenario.mrio_fips = [str(f).zfill(5) for f in args["mrio_fips_override"]]
-        if args.get("rpc_method_override"):
-            scenario.rpc_method = args["rpc_method_override"]
+            raw_mrio = _normalize_mcp_fips_list(
+                args["mrio_fips_override"], "mrio_fips_override", allow_empty=True
+            )
+            scenario.mrio_fips = [f for f in raw_mrio if f not in set(scenario.fips)]
+        if args.get("rpc_method_override") is not None:
+            scenario.rpc_method = str(args["rpc_method_override"]).strip().lower()  # type: ignore[assignment]
+        scenario = CompositeScenario.model_validate(scenario.model_dump())
     else:
         scenario = CompositeScenario.model_validate(raw_scenario)
 
@@ -952,8 +972,10 @@ def _tool_compare_rpc_methods(
     solver_fn: SolverFn | None = None,
 ) -> dict[str, Any]:
     fn, solver_ref = _resolve_solver(solver_fn)
-    fips = [str(f).zfill(5) for f in args["fips"]]
-    sector_code = str(args["sector_code"])
+    fips = _normalize_mcp_fips_list(args.get("fips"), "fips")
+    sector_code = str(args.get("sector_code", "")).strip()
+    if not sector_code:
+        raise ValueError("'sector_code' must be a non-empty BEA 402 industry code.")
     shock_type = args.get("shock_type", "output")
     amount = float(args.get("amount", 100_000_000.0))
     flq_delta = float(args.get("flq_delta", 0.25))
@@ -1022,16 +1044,18 @@ def _tool_compare_rpc_methods(
 
 
 def _tool_run_industry_contribution(args: dict[str, Any]) -> dict[str, Any]:
-    raw_fips = args.get("fips")
+    fips_list = _normalize_mcp_fips_list(args.get("fips"), "fips")
     raw_sectors = args.get("sector_codes")
-    if not isinstance(raw_fips, list) or not raw_fips:
-        raise ValueError("'fips' must be a non-empty list of 5-digit FIPS codes.")
     if not isinstance(raw_sectors, list) or not raw_sectors:
         raise ValueError("'sector_codes' must be a non-empty list of BEA 402 sector codes.")
-
-    fips_list = [str(f).strip().zfill(5) for f in raw_fips]
-    sector_list = [str(s).strip() for s in raw_sectors]
+    sector_list = [str(s).strip() for s in raw_sectors if str(s).strip()]
+    if not sector_list:
+        raise ValueError("'sector_codes' must contain at least one non-empty BEA 402 sector code.")
     rpc_method = str(args.get("rpc_method", "gravity")).strip().lower()
+    if rpc_method not in ("gravity", "flq", "aflq", "slq"):
+        raise ValueError(
+            f"Unsupported 'rpc_method': {rpc_method!r}. Expected gravity, flq, aflq, or slq."
+        )
     flq_delta = float(args.get("flq_delta", 0.25))
     if not math.isfinite(flq_delta) or not (0.0 < flq_delta < 1.0):
         raise ValueError(f"'flq_delta' must be finite and in (0, 1), got {flq_delta!r}.")
@@ -1065,8 +1089,8 @@ def _tool_run_lifecycle_scenario(args: dict[str, Any]) -> dict[str, Any]:
     else:
         spec = LifecycleRequest.model_validate(raw_req)
 
-    if args.get("fips"):
-        spec.fips = [str(f).strip().zfill(5) for f in args["fips"]]
+    if args.get("fips") is not None:
+        spec.fips = _normalize_mcp_fips_list(args["fips"], "fips")
     if args.get("rpc_method"):
         spec.rpc_method = str(args["rpc_method"]).strip().lower()  # type: ignore[assignment]
     if "discount_rate" in args and args["discount_rate"] is not None:

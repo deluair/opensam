@@ -541,23 +541,42 @@ def compute_slq_vector(
     Uses employment shares for all sectors with positive national employment and output
     shares for zero-employment BEA sectors (``531HSO`` owner-occupied housing, ``4200ID``).
     """
-    reg_emp_tot = float(reg_emp.sum())
-    nat_emp_tot = float(nat_emp.sum())
-    reg_out_tot = float(reg_output.sum())
-    nat_out_tot = float(nat_output.sum())
+    reg_emp_arr = np.asarray(reg_emp, dtype=np.float64)
+    reg_out_arr = np.asarray(reg_output, dtype=np.float64)
+    nat_emp_arr = np.asarray(nat_emp, dtype=np.float64)
+    nat_out_arr = np.asarray(nat_output, dtype=np.float64)
+    if not (reg_emp_arr.shape == reg_out_arr.shape == nat_emp_arr.shape == nat_out_arr.shape):
+        raise ValueError("All SLQ input arrays must share identical shapes.")
+    if not (
+        np.all(np.isfinite(reg_emp_arr))
+        and np.all(np.isfinite(reg_out_arr))
+        and np.all(np.isfinite(nat_emp_arr))
+        and np.all(np.isfinite(nat_out_arr))
+    ):
+        raise ValueError("SLQ input arrays must contain only finite entries.")
 
-    slq = np.zeros_like(reg_emp, dtype=np.float64)
-    has_nat_emp = nat_emp > 0.0
+    reg_emp_pos = np.maximum(reg_emp_arr, 0.0)
+    reg_out_pos = np.maximum(reg_out_arr, 0.0)
+    nat_emp_pos = np.maximum(nat_emp_arr, 0.0)
+    nat_out_pos = np.maximum(nat_out_arr, 0.0)
+
+    reg_emp_tot = float(reg_emp_pos.sum())
+    nat_emp_tot = float(nat_emp_pos.sum())
+    reg_out_tot = float(reg_out_pos.sum())
+    nat_out_tot = float(nat_out_pos.sum())
+
+    slq = np.zeros_like(reg_emp_pos, dtype=np.float64)
+    has_nat_emp = nat_emp_pos > 0.0
 
     if reg_emp_tot > 0.0 and nat_emp_tot > 0.0:
-        reg_share = reg_emp / reg_emp_tot
-        nat_share = nat_emp / nat_emp_tot
+        reg_share = reg_emp_pos / reg_emp_tot
+        nat_share = nat_emp_pos / nat_emp_tot
         slq = np.divide(reg_share, nat_share, out=slq, where=has_nat_emp & (nat_share > 0.0))
 
-    zero_nat_emp = (~has_nat_emp) & (nat_output > 0.0)
+    zero_nat_emp = (~has_nat_emp) & (nat_out_pos > 0.0)
     if reg_out_tot > 0.0 and nat_out_tot > 0.0 and np.any(zero_nat_emp):
-        reg_out_share = reg_output / reg_out_tot
-        nat_out_share = nat_output / nat_out_tot
+        reg_out_share = reg_out_pos / reg_out_tot
+        nat_out_share = nat_out_pos / nat_out_tot
         slq[zero_nat_emp] = np.divide(
             reg_out_share[zero_nat_emp],
             nat_out_share[zero_nat_emp],
@@ -588,39 +607,44 @@ def compute_rpc_from_lq(
     slq_arr = np.asarray(slq, dtype=np.float64)
     if not np.all(np.isfinite(slq_arr)):
         raise ValueError("slq must contain only finite entries.")
+    slq_pos = np.maximum(slq_arr, 0.0)
 
     if method == "slq":
-        return np.clip(np.minimum(1.0, slq_arr), 0.0, 1.0)
+        return np.clip(np.minimum(1.0, slq_pos), 0.0, 1.0)
 
     if not math.isfinite(flq_delta) or not (0.0 <= float(flq_delta) < 1.0):
         raise ValueError(f"flq_delta must lie in [0.0, 1.0), got {flq_delta}")
     if not math.isfinite(reg_total_emp) or not math.isfinite(nat_total_emp):
         raise ValueError("reg_total_emp and nat_total_emp must be finite.")
-    if not np.all(np.isfinite(reg_supply)) or not np.all(np.isfinite(reg_demand)):
+    reg_supply_arr = np.asarray(reg_supply, dtype=np.float64)
+    reg_demand_arr = np.asarray(reg_demand, dtype=np.float64)
+    if not (slq_pos.shape == reg_supply_arr.shape == reg_demand_arr.shape):
+        raise ValueError("slq, reg_supply, and reg_demand must share identical shapes.")
+    if not np.all(np.isfinite(reg_supply_arr)) or not np.all(np.isfinite(reg_demand_arr)):
         raise ValueError("reg_supply and reg_demand must contain only finite entries.")
 
     if reg_total_emp <= 0.0 or nat_total_emp <= 0.0:
-        return np.zeros_like(slq_arr, dtype=np.float64)
+        return np.zeros_like(slq_pos, dtype=np.float64)
 
     emp_ratio = min(1.0, max(0.0, float(reg_total_emp) / float(nat_total_emp)))
     lam_star = float(np.log2(1.0 + emp_ratio)) ** float(flq_delta)
 
     # Supply-demand pooling upper bound: region cannot self-supply more than S_i^r / D_i^r
     sd_cap = np.divide(
-        reg_supply,
-        reg_demand,
-        out=np.zeros_like(reg_supply, dtype=np.float64),
-        where=reg_demand > 0.0,
+        reg_supply_arr,
+        reg_demand_arr,
+        out=np.zeros_like(reg_supply_arr, dtype=np.float64),
+        where=reg_demand_arr > 0.0,
     )
     sd_cap = np.minimum(1.0, np.maximum(sd_cap, 0.0))
 
     if method == "flq":
-        raw = lam_star * slq
+        raw = lam_star * slq_pos
         return np.clip(np.minimum(raw, sd_cap), 0.0, 1.0)
 
     if method == "aflq":
-        spec_factor = np.where(slq > 1.0, np.log2(1.0 + slq), 1.0)
-        raw = lam_star * slq * spec_factor
+        spec_factor = np.where(slq_pos > 1.0, np.log2(1.0 + slq_pos), 1.0)
+        raw = lam_star * slq_pos * spec_factor
         return np.clip(np.minimum(raw, sd_cap), 0.0, 1.0)
 
     raise ValueError(f"compute_rpc_from_lq does not handle method={method!r}")
@@ -1633,6 +1657,8 @@ class Regionalizer:
         """
         if rpc_method not in ("gravity", "flq", "aflq", "slq"):
             raise ValueError(f"Unsupported rpc_method: {rpc_method!r}")
+        if not math.isfinite(beta_scale) or beta_scale <= 0.0:
+            raise ValueError(f"beta_scale must be finite and strictly positive, got {beta_scale!r}")
 
         req_fips, constituent, region_name, state_abbr, is_statewide = self._resolve_region(
             fips_list
@@ -1667,11 +1693,14 @@ class Regionalizer:
 
         # Apply optional Monte Carlo perturbation to employment/output supply
         if emp_perturbation is not None:
-            pert = np.maximum(np.asarray(emp_perturbation, dtype=np.float64), 0.0)
-            if pert.shape != (len(self.nat.codes),):
+            raw_pert = np.asarray(emp_perturbation, dtype=np.float64)
+            if raw_pert.shape != (len(self.nat.codes),):
                 raise ValueError(
-                    f"emp_perturbation must have shape ({len(self.nat.codes)},), got {pert.shape}"
+                    f"emp_perturbation must have shape ({len(self.nat.codes)},), got {raw_pert.shape}"
                 )
+            if not np.all(np.isfinite(raw_pert)):
+                raise ValueError("emp_perturbation must contain only finite entries.")
+            pert = np.maximum(raw_pert, 0.0)
             emp = emp * pert
             li = li * pert
             output = output * pert

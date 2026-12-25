@@ -780,9 +780,10 @@ _UNIT_MULTIPLIERS: dict[str, float] = {
     "trillion": 1e12,
 }
 
-# Matches: -$250M, $1.2B, $1,250.50 million, $1,250.5M, $500k, $10,000,000, +$40 million
+# Matches: -$250M, $-250M, $1.2B, $1,250.50 million, $1,250.5M, $500k, $10,000,000, +$40 million
 _DOLLAR_PREFIX_RE = re.compile(
-    r"(?P<sign>[+-])?\s*\$\s*(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+    r"(?P<sign>[+-])?\s*\$\s*(?P<sign_after>[+-])?\s*"
+    r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
     r"\s*(?P<unit>trillion|billion|million|thousand|bn|mn|mm|k|m|b|t)?\b",
     re.IGNORECASE,
 )
@@ -795,11 +796,11 @@ _DOLLAR_SUFFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Matches: +1,000 software jobs, 10k jobs, 1.5k workers, -300 workers, 500 new jobs
+# Matches: +1,000 software jobs, 10k jobs, 1.5k workers, 500 R&D workers, -300 workers
 _JOBS_RE = re.compile(
     r"(?P<sign>[+-])?\s*(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
     r"(?:\s*(?P<unit>k|thousand|million)\b)?"
-    r"(?:\s+[a-zA-Z/-]+){0,3}\s+"
+    r"(?:\s+[a-zA-Z0-9&/-]+){0,3}\s+"
     r"(?:jobs?|workers?|employees?|hires?|positions?|roles?|staff|fte|ftes)\b",
     re.IGNORECASE,
 )
@@ -821,11 +822,11 @@ def _parse_amount_and_type(prompt: str) -> dict[str, Any]:
             val *= _UNIT_MULTIPLIERS[unit_str.lower()]
         return val
 
-    # 1. Dollar prefix ($250M, $1.2B, $1,250.5M, $500k)
+    # 1. Dollar prefix ($250M, -$250M, $-250M, $1.2B, $1,250.5M, $500k)
     m = _DOLLAR_PREFIX_RE.search(norm_prompt)
     if m:
         mag = _to_number(m.group("num"), m.group("unit"))
-        explicit_sign = m.group("sign")
+        explicit_sign = m.group("sign") or m.group("sign_after")
         sign = -1 if (explicit_sign == "-" or (explicit_sign is None and has_neg_cue)) else 1
         shock_type: ShockType = "labor_income" if has_labor_cue else "output"
         return {
@@ -1188,7 +1189,12 @@ def parse_nl_scenario(prompt: str) -> dict[str, Any]:
             f"Low industry match confidence ({selected_sector['confidence']:.2f}) for "
             f"{selected_sector['code']} ({selected_sector['name']}); verify sector_matches."
         )
-    if mag["sign"] < 0:
+    if mag["amount"] == 0.0:
+        warnings.append(
+            "Zero shock magnitude parsed; single-sector ShockRequest requires amount > 0 "
+            "(routed to composite_scenario with zero net impact)."
+        )
+    elif mag["sign"] < 0:
         warnings.append(
             "Negative shock detected; route through run_composite_scenario (signed superposition) "
             "since single-sector ShockRequest requires amount > 0."

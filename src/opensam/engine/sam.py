@@ -184,7 +184,17 @@ def compute_9bracket_household_closure(model: RegionalModelData) -> HouseholdClo
         inc_weights = hh_shares.copy()
 
     # Bracket-specific effective tax & social insurance leakages
-    soc_ins = float(np.clip(model.effective_social_ins_rate, 0.0, 0.30))
+    raw_soc = float(model.effective_social_ins_rate)
+    if not math.isfinite(raw_soc):
+        raise ValueError(
+            f"effective_social_ins_rate must be finite, got {model.effective_social_ins_rate!r}"
+        )
+    raw_comm = float(model.commuting_retention_rate)
+    if not math.isfinite(raw_comm) or not (0.0 <= raw_comm <= 1.0):
+        raise ValueError(
+            f"commuting_retention_rate must be finite in [0, 1], got {model.commuting_retention_rate!r}"
+        )
+    soc_ins = float(np.clip(raw_soc, 0.0, 0.30))
     primary_abbr = model.state_abbr.split("/")[0].strip()
     if len(primary_abbr) != 2 and model.fips_list:
         try:
@@ -437,7 +447,20 @@ class RegionalSAMEngine:
         beta_scale: float = 1.0,
     ) -> ClosedSAMSystem:
         """Build or retrieve a cached ``(402 + 9) x (402 + 9)`` closed regional SAM."""
-        norm_fips = tuple(dict.fromkeys(str(f).strip().zfill(5) for f in fips_list))
+        if not fips_list:
+            raise ValueError("fips_list must contain at least one 5-digit FIPS code.")
+        cleaned_fips: list[str] = []
+        for f in fips_list:
+            raw = str(f).strip()
+            if not raw or not raw.isdigit() or len(raw) > 5:
+                raise ValueError(f"Invalid county/state FIPS code: {f!r}")
+            cleaned_fips.append(raw.zfill(5))
+        if not math.isfinite(flq_delta) or not (0.0 < float(flq_delta) < 1.0):
+            raise ValueError(f"flq_delta must be finite and in (0, 1), got {flq_delta!r}")
+        if not math.isfinite(beta_scale) or float(beta_scale) <= 0.0:
+            raise ValueError(f"beta_scale must be finite and strictly positive, got {beta_scale!r}")
+
+        norm_fips = tuple(dict.fromkeys(cleaned_fips))
         key = (norm_fips, rpc_method, round(float(flq_delta), 5), round(float(beta_scale), 5))
         cached = self._sam_cache.get(key)
         if cached is not None:
