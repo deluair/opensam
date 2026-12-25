@@ -20,6 +20,7 @@ scenario library::
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from typing import Any
 
@@ -33,6 +34,7 @@ from opensam.ai.scenarios import (
 )
 from opensam.engine.contribution import ContributionResult, run_industry_contribution
 from opensam.engine.dynamic import (
+    CrowdingOutConfig,
     LifecycleRequest,
     LifecycleResult,
     get_lifecycle_preset,
@@ -102,9 +104,9 @@ def _resolve_shock_magnitude(
         )
 
     shock_type, amount = provided[0]
-    if amount <= 0.0:
+    if not math.isfinite(amount) or amount <= 0.0:
         raise ValueError(
-            f"Single-sector shock amount must be positive (got {amount}). "
+            f"Single-sector shock amount must be finite and positive (got {amount!r}). "
             "Use sam.scenario(CompositeScenario(...)) for negative/signed shocks."
         )
     return shock_type, amount
@@ -260,11 +262,12 @@ class OpenSAM:
         if apply_crowding_out is not None:
             spec.include_supply_constraint = bool(apply_crowding_out)
         if unemployment_rate is not None:
-            spec.crowding_out_config = spec.crowding_out_config.model_copy(
-                update={"unemployment_rate": float(unemployment_rate)}
-            )
+            cfg_data = spec.crowding_out_config.model_dump()
+            cfg_data["unemployment_rate"] = float(unemployment_rate)
+            spec.crowding_out_config = CrowdingOutConfig.model_validate(cfg_data)
         if include_environment is not None:
             spec.include_environment = bool(include_environment)
+        spec = LifecycleRequest.model_validate(spec.model_dump())
         return run_lifecycle_scenario(spec, engine=self.engine)
 
     def margin_split(

@@ -30,7 +30,7 @@ import math
 from typing import Any, Literal
 
 import numpy as np
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from opensam.engine.fiscal import estimate_fiscal_impact, state_abbr_from_fips
 from opensam.engine.regionalize import RegionalModelData
@@ -60,6 +60,8 @@ LaborMarketRegime = Literal["slack", "balanced", "tight", "overheated"]
 
 class CrowdingOutConfig(BaseModel):
     """Parameterization of regional labor-market & capital supply constraints (CGE-Lite)."""
+
+    model_config = ConfigDict(validate_assignment=True)
 
     unemployment_rate: float = Field(
         0.038,
@@ -192,6 +194,7 @@ def _compute_supply_constraint_core(
     config: CrowdingOutConfig,
 ) -> SupplyConstrainedResult:
     """Evaluate closed-form CGE-Lite supply constraint on any regional SAM impact breakdown."""
+    config = CrowdingOutConfig.model_validate(config.model_dump())
     reg_emp = max(float(np.maximum(regional_data.employment, 0.0).sum()), 1.0)
     u = float(config.unemployment_rate)
     u_star = float(config.nairu)
@@ -389,6 +392,8 @@ class LifecyclePhase(BaseModel):
 class LifecycleRequest(BaseModel):
     """Input specification for a multi-year regional capital project lifecycle simulation."""
 
+    model_config = ConfigDict(validate_assignment=True)
+
     name: str = "Multi-Year Project Lifecycle"
     description: str = ""
     fips: list[str] = Field(..., min_length=1)
@@ -567,6 +572,7 @@ def run_lifecycle_scenario(
     carbon trajectories, computes real social NPV at ``req.discount_rate``, and
     optionally evaluates the supply-constrained CGE-Lite trajectory alongside it.
     """
+    req = LifecycleRequest.model_validate(req.model_dump())
     sam_engine = engine if engine is not None else get_sam_engine()
     system = sam_engine.get_closed_sam(
         req.fips,

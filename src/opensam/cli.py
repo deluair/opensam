@@ -27,6 +27,7 @@ from typing import Annotated
 
 import duckdb
 import typer
+from pydantic import ValidationError
 from rich import box
 from rich.console import Console
 from rich.panel import Panel
@@ -35,6 +36,8 @@ from rich.table import Table
 from opensam.engine.contribution import ContributionResult, run_industry_contribution
 from opensam.engine.dynamic import (
     LIFECYCLE_PRESETS,
+    CrowdingOutConfig,
+    LifecycleRequest,
     LifecycleResult,
     get_lifecycle_preset,
     list_lifecycle_presets,
@@ -126,8 +129,10 @@ def _resolve_shock_input(
         raise typer.Exit(code=2)
 
     shock_type, amount = provided[0]
-    if amount <= 0:
-        console.print(f"[bold red]Error:[/bold red] Shock amount must be positive, got {amount}.")
+    if not math.isfinite(amount) or amount <= 0:
+        console.print(
+            f"[bold red]Error:[/bold red] Shock amount must be finite and positive, got {amount}."
+        )
         raise typer.Exit(code=2)
     return shock_type, float(amount)
 
@@ -381,7 +386,11 @@ def cmd_build(
     ] = False,
 ) -> None:
     """Build National 402-sector BEA I-O core + state county SAM database in one command."""
-    abbr = normalize_state_abbr(state)
+    try:
+        abbr = normalize_state_abbr(state)
+    except ValueError as exc:
+        console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=2) from exc
     console.print(f"[bold cyan]OpenSAM Build[/bold cyan] — National BEA I-O + {STATE_ABBR_TO_NAME[abbr]} ({abbr})")
 
     nat_meta = fetch_national_bea_io(force=force, build=True)
@@ -414,7 +423,11 @@ def cmd_fetch(
     force: Annotated[bool, typer.Option("--force", help="Force re-download of raw federal API files.")] = False,
 ) -> None:
     """Download federal APIs & build county SAM tables on demand for ANY US state."""
-    abbr = normalize_state_abbr(state)
+    try:
+        abbr = normalize_state_abbr(state)
+    except ValueError as exc:
+        console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=2) from exc
     county_list = _parse_fips_csv(counties) if counties else None
     console.print(
         f"[bold cyan]Fetching {STATE_ABBR_TO_NAME[abbr]} ({abbr})[/bold cyan] "
@@ -508,8 +521,18 @@ def cmd_shock(
         )
         raise typer.Exit(code=2)
 
-    if not (0.0 < unemployment < 0.5):
-        console.print(f"[bold red]Error:[/bold red] --unemployment must be in (0, 0.5), got {unemployment}.")
+    if not math.isfinite(flq_delta) or not (0.0 < flq_delta < 1.0):
+        console.print(f"[bold red]Error:[/bold red] --flq-delta must be in (0, 1), got {flq_delta}.")
+        raise typer.Exit(code=2)
+
+    if not (20 <= mc_draws <= 500):
+        console.print(f"[bold red]Error:[/bold red] --mc-draws must be in [20, 500], got {mc_draws}.")
+        raise typer.Exit(code=2)
+
+    if not math.isfinite(unemployment) or not (0.005 <= unemployment <= 0.35):
+        console.print(
+            f"[bold red]Error:[/bold red] --unemployment must be in [0.005, 0.35], got {unemployment}."
+        )
         raise typer.Exit(code=2)
 
     fips_list = _parse_fips_csv(fips)
@@ -521,25 +544,34 @@ def cmd_shock(
     mrio_list = _parse_fips_csv(mrio)
     solver, _ = _require_regional_solver()
 
-    req = ShockRequest(
-        fips=fips_list,
-        sector_code=sector.strip(),
-        shock_type=shock_type,
-        amount=amount,
-        rpc_method=rpc_norm,  # type: ignore[arg-type]
-        flq_delta=flq_delta,
-        price_basis=pb_norm,  # type: ignore[arg-type]
-        demand_channel=dc_norm,  # type: ignore[arg-type]
-        apply_crowding_out=crowding_out,
-        unemployment_rate=unemployment,
-        include_mrio=bool(mrio_list),
-        mrio_fips=mrio_list,
-        include_uncertainty=uq,
-        mc_draws=mc_draws,
-        include_paths=paths,
-        include_environment=env,
-    )
-    res = solver(req)
+    try:
+        req = ShockRequest(
+            fips=fips_list,
+            sector_code=sector.strip(),
+            shock_type=shock_type,
+            amount=amount,
+            rpc_method=rpc_norm,  # type: ignore[arg-type]
+            flq_delta=flq_delta,
+            price_basis=pb_norm,  # type: ignore[arg-type]
+            demand_channel=dc_norm,  # type: ignore[arg-type]
+            apply_crowding_out=crowding_out,
+            unemployment_rate=unemployment,
+            include_mrio=bool(mrio_list),
+            mrio_fips=mrio_list,
+            include_uncertainty=uq,
+            mc_draws=mc_draws,
+            include_paths=paths,
+            include_environment=env,
+        )
+    except ValidationError as exc:
+        console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+    try:
+        res = solver(req)
+    except (ValueError, KeyError, FileNotFoundError) as exc:
+        console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
 
     if json_out == "-":
         typer.echo(res.model_dump_json(indent=2))
@@ -615,20 +647,31 @@ def cmd_contribution(
         console.print(f"[bold red]Error:[/bold red] Invalid --rpc {rpc!r}. Choose from {', '.join(RPC_METHODS)}.")
         raise typer.Exit(code=2)
 
+    if not math.isfinite(flq_delta) or not (0.0 < flq_delta < 1.0):
+        console.print(f"[bold red]Error:[/bold red] --flq-delta must be in (0, 1), got {flq_delta}.")
+        raise typer.Exit(code=2)
+    if top_n < 1:
+        console.print(f"[bold red]Error:[/bold red] --top-n must be >= 1, got {top_n}.")
+        raise typer.Exit(code=2)
+
     fips_list = _parse_fips_csv(fips)
     sector_list = [s.strip() for s in sectors.split(",") if s.strip()]
     if not fips_list or not sector_list:
         console.print("[bold red]Error:[/bold red] Provide valid --fips and --sectors values.")
         raise typer.Exit(code=2)
 
-    res = run_industry_contribution(
-        fips=fips_list,
-        sector_codes=sector_list,
-        rpc_method=rpc_norm,  # type: ignore[arg-type]
-        flq_delta=flq_delta,
-        include_environment=env,
-        top_n=top_n,
-    )
+    try:
+        res = run_industry_contribution(
+            fips=fips_list,
+            sector_codes=sector_list,
+            rpc_method=rpc_norm,  # type: ignore[arg-type]
+            flq_delta=flq_delta,
+            include_environment=env,
+            top_n=top_n,
+        )
+    except (ValueError, KeyError, FileNotFoundError) as exc:
+        console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
 
     if json_out == "-":
         typer.echo(res.model_dump_json(indent=2))
@@ -743,24 +786,35 @@ def cmd_lifecycle(
         raise typer.Exit(code=2)
 
     spec = get_lifecycle_preset(preset)
-    if fips:
-        spec.fips = _parse_fips_csv(fips)
-    if rpc:
-        rpc_norm = rpc.strip().lower()
-        if rpc_norm not in RPC_METHODS:
-            console.print(f"[bold red]Error:[/bold red] Invalid --rpc {rpc!r}.")
-            raise typer.Exit(code=2)
-        spec.rpc_method = rpc_norm  # type: ignore[assignment]
-    if discount_rate is not None:
-        spec.discount_rate = float(discount_rate)
-    spec.include_supply_constraint = crowding_out
-    if unemployment is not None:
-        spec.crowding_out_config = spec.crowding_out_config.model_copy(
-            update={"unemployment_rate": float(unemployment)}
-        )
-    spec.include_environment = env
+    try:
+        if fips:
+            parsed_fips = _parse_fips_csv(fips)
+            if not parsed_fips:
+                raise ValueError("Provide at least one valid 5-digit FIPS code via --fips.")
+            spec.fips = parsed_fips
+        if rpc:
+            rpc_norm = rpc.strip().lower()
+            if rpc_norm not in RPC_METHODS:
+                raise ValueError(f"Invalid --rpc {rpc!r}. Choose from {', '.join(RPC_METHODS)}.")
+            spec.rpc_method = rpc_norm  # type: ignore[assignment]
+        if discount_rate is not None:
+            spec.discount_rate = float(discount_rate)
+        spec.include_supply_constraint = crowding_out
+        if unemployment is not None:
+            cfg_data = spec.crowding_out_config.model_dump()
+            cfg_data["unemployment_rate"] = float(unemployment)
+            spec.crowding_out_config = CrowdingOutConfig.model_validate(cfg_data)
+        spec.include_environment = env
+        spec = LifecycleRequest.model_validate(spec.model_dump())
+    except (ValidationError, ValueError) as exc:
+        console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=2) from exc
 
-    res = run_lifecycle_scenario(spec)
+    try:
+        res = run_lifecycle_scenario(spec)
+    except (ValueError, KeyError, FileNotFoundError) as exc:
+        console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
 
     if json_out == "-":
         typer.echo(res.model_dump_json(indent=2))
@@ -860,6 +914,10 @@ def cmd_compare_rpc(
     json_out: Annotated[str | None, typer.Option("--json", help="Optional JSON output path (or '-' for stdout).")] = None,
 ) -> None:
     """Compare Gravity vs FLQ vs AFLQ vs SLQ regionalization methods side by side."""
+    if not math.isfinite(flq_delta) or not (0.0 < flq_delta < 1.0):
+        console.print(f"[bold red]Error:[/bold red] --flq-delta must be in (0, 1), got {flq_delta}.")
+        raise typer.Exit(code=2)
+
     fips_list = _parse_fips_csv(fips)
     if not fips_list:
         console.print("[bold red]Error:[/bold red] Provide at least one 5-digit FIPS via --fips.")
@@ -869,20 +927,24 @@ def cmd_compare_rpc(
     solver, _ = _require_regional_solver()
 
     results: dict[RPCMethod, ShockResult] = {}
-    for method in RPC_METHODS:
-        req = ShockRequest(
-            fips=fips_list,
-            sector_code=sector.strip(),
-            shock_type=shock_type,
-            amount=amount,
-            rpc_method=method,
-            flq_delta=flq_delta,
-            include_mrio=False,
-            include_uncertainty=False,
-            include_paths=False,
-            include_environment=False,
-        )
-        results[method] = solver(req)
+    try:
+        for method in RPC_METHODS:
+            req = ShockRequest(
+                fips=fips_list,
+                sector_code=sector.strip(),
+                shock_type=shock_type,
+                amount=amount,
+                rpc_method=method,
+                flq_delta=flq_delta,
+                include_mrio=False,
+                include_uncertainty=False,
+                include_paths=False,
+                include_environment=False,
+            )
+            results[method] = solver(req)
+    except (ValidationError, ValueError, KeyError, FileNotFoundError) as exc:
+        console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
 
     slq_out = results["slq"].total.output
     rows_payload = []
@@ -945,6 +1007,9 @@ def cmd_sectors(
     limit: Annotated[int, typer.Option("--limit", "-n", help="Maximum rows to display.")] = 30,
 ) -> None:
     """Search and inspect all 402 BEA Detail industries."""
+    if limit < 1:
+        console.print(f"[bold red]Error:[/bold red] --limit must be >= 1, got {limit}.")
+        raise typer.Exit(code=2)
     if not NATIONAL_SECTORS_PARQUET.exists():
         console.print(
             "[bold red]Error:[/bold red] National sector catalog not found. "
@@ -1007,6 +1072,9 @@ def cmd_counties(
     limit: Annotated[int, typer.Option("--limit", "-n", help="Maximum counties to display.")] = 30,
 ) -> None:
     """List built counties with 2025 BEA GDP, employment, and LODES8 commuting retention."""
+    if limit < 1:
+        console.print(f"[bold red]Error:[/bold red] --limit must be >= 1, got {limit}.")
+        raise typer.Exit(code=2)
     built = list_built_states()
     if not built:
         console.print(
@@ -1014,7 +1082,11 @@ def cmd_counties(
         )
         raise typer.Exit(code=1)
 
-    abbr = normalize_state_abbr(state) if state else built[0]
+    try:
+        abbr = normalize_state_abbr(state) if state else built[0]
+    except ValueError as exc:
+        console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=2) from exc
     paths = state_artifact_paths(abbr)
     macro_path = paths["macro"]
     ind_path = paths["industry"]

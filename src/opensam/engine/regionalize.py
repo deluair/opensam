@@ -10,6 +10,7 @@ MRIO trade and commuting share tensors.
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -112,6 +113,10 @@ def _spectral_radius_nonneg(mat: np.ndarray, max_iter: int = 120, tol: float = 1
     Falls back to exact ``np.linalg.eigvals`` if a nilpotent/defective block prevents
     rapid eigenvector convergence.
     """
+    if mat.ndim != 2 or mat.shape[0] != mat.shape[1]:
+        raise ValueError(f"Expected a square 2D matrix, got shape {mat.shape}")
+    if not np.all(np.isfinite(mat)):
+        raise ValueError("Matrix must contain only finite entries.")
     n = mat.shape[0]
     if n == 0 or float(mat.max()) <= 0.0:
         return 0.0
@@ -580,14 +585,22 @@ def compute_rpc_from_lq(
     - ``aflq``: Augmented FLQ adding the regional specialization factor ``log2(1 + SLQ_i)``
       when ``SLQ_i > 1`` (Flegg & Webber 2000), capped at ``min(1.0, S_i^r / D_i^r)``.
     """
-    if method == "slq":
-        return np.clip(np.minimum(1.0, slq), 0.0, 1.0)
+    slq_arr = np.asarray(slq, dtype=np.float64)
+    if not np.all(np.isfinite(slq_arr)):
+        raise ValueError("slq must contain only finite entries.")
 
-    if not (0.0 <= float(flq_delta) < 1.0):
+    if method == "slq":
+        return np.clip(np.minimum(1.0, slq_arr), 0.0, 1.0)
+
+    if not math.isfinite(flq_delta) or not (0.0 <= float(flq_delta) < 1.0):
         raise ValueError(f"flq_delta must lie in [0.0, 1.0), got {flq_delta}")
+    if not math.isfinite(reg_total_emp) or not math.isfinite(nat_total_emp):
+        raise ValueError("reg_total_emp and nat_total_emp must be finite.")
+    if not np.all(np.isfinite(reg_supply)) or not np.all(np.isfinite(reg_demand)):
+        raise ValueError("reg_supply and reg_demand must contain only finite entries.")
 
     if reg_total_emp <= 0.0 or nat_total_emp <= 0.0:
-        return np.zeros_like(slq, dtype=np.float64)
+        return np.zeros_like(slq_arr, dtype=np.float64)
 
     emp_ratio = min(1.0, max(0.0, float(reg_total_emp) / float(nat_total_emp)))
     lam_star = float(np.log2(1.0 + emp_ratio)) ** float(flq_delta)
@@ -636,10 +649,15 @@ def compute_flq_matrix(
     estimator (``compute_rpc_from_lq``) for direct methodological comparison with
     classical cell-level FLQ/AFLQ regionalization.
     """
-    if not (0.0 <= float(flq_delta) < 1.0):
+    if not math.isfinite(flq_delta) or not (0.0 <= float(flq_delta) < 1.0):
         raise ValueError(f"flq_delta must lie in [0.0, 1.0), got {flq_delta}")
+    if not math.isfinite(reg_total_emp) or not math.isfinite(nat_total_emp):
+        raise ValueError("reg_total_emp and nat_total_emp must be finite.")
 
-    s = np.maximum(np.asarray(slq, dtype=np.float64), 0.0)
+    raw_s = np.asarray(slq, dtype=np.float64)
+    if not np.all(np.isfinite(raw_s)):
+        raise ValueError("slq must contain only finite entries.")
+    s = np.maximum(raw_s, 0.0)
     n = s.size
     if n == 0 or reg_total_emp <= 0.0 or nat_total_emp <= 0.0:
         return np.zeros((n, n), dtype=np.float64)

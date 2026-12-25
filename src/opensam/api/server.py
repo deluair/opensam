@@ -35,6 +35,7 @@ from opensam.ai.scenarios import (
 from opensam.engine.contribution import ContributionResult, run_industry_contribution
 from opensam.engine.dynamic import (
     LIFECYCLE_PRESETS,
+    CrowdingOutConfig,
     LifecycleRequest,
     LifecycleResult,
     get_lifecycle_preset,
@@ -1048,13 +1049,14 @@ def create_app() -> FastAPI:
         if "apply_crowding_out" in body.model_fields_set:
             spec.include_supply_constraint = bool(body.apply_crowding_out)
         if "unemployment_rate" in body.model_fields_set:
-            spec.crowding_out_config = spec.crowding_out_config.model_copy(
-                update={"unemployment_rate": float(body.unemployment_rate)}
-            )
+            cfg_data = spec.crowding_out_config.model_dump()
+            cfg_data["unemployment_rate"] = float(body.unemployment_rate)
+            spec.crowding_out_config = CrowdingOutConfig.model_validate(cfg_data)
         if body.include_environment is not None:
             spec.include_environment = bool(body.include_environment)
 
         try:
+            spec = LifecycleRequest.model_validate(spec.model_dump())
             return run_lifecycle_scenario(spec)
         except (KeyError, ValueError, FileNotFoundError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -25,6 +25,7 @@ Key methodological features:
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -143,7 +144,10 @@ def compute_9bracket_household_closure(model: RegionalModelData) -> HouseholdClo
     federal and state effective personal income taxes, and applies BLS/Dynan-Skinner-Zeldes
     disposable MPCs.
     """
-    counts = np.maximum(np.asarray(model.household_bracket_counts, dtype=np.float64), 0.0)
+    raw_counts = np.asarray(model.household_bracket_counts, dtype=np.float64)
+    if not np.all(np.isfinite(raw_counts)):
+        raise ValueError("household_bracket_counts must contain finite numbers.")
+    counts = np.maximum(raw_counts, 0.0)
     if counts.size != len(ACS_BRACKET_LABELS):
         raise ValueError(
             f"Expected {len(ACS_BRACKET_LABELS)} household brackets, got {counts.size}"
@@ -157,6 +161,8 @@ def compute_9bracket_household_closure(model: RegionalModelData) -> HouseholdClo
 
     means = ACS_BRACKET_MIDPOINTS_USD.copy()
     agg_inc = float(model.agg_household_income_usd)
+    if not math.isfinite(agg_inc):
+        raise ValueError(f"agg_household_income_usd must be finite, got {agg_inc!r}")
 
     if tot_hh > 0.0:
         lower8_inc = float(np.dot(counts[:8], means[:8]))
@@ -340,8 +346,8 @@ def _resolve_direct_output_usd(
     amount: float,
 ) -> float:
     """Convert an output, employment, or labor-income shock into direct output in USD."""
-    if amount <= 0.0:
-        raise ValueError(f"Shock amount must be strictly positive, got {amount}")
+    if not math.isfinite(amount) or amount <= 0.0:
+        raise ValueError(f"Shock amount must be finite and strictly positive, got {amount!r}")
 
     if shock_type == "output":
         return float(amount)
@@ -827,7 +833,8 @@ class RegionalSAMEngine:
         )
 
         # Top affected sectors sorted by total output
-        order = np.argsort(-x_total)[:top_n]
+        limit_n = max(0, int(top_n))
+        order = np.argsort(-x_total)[:limit_n]
         top_sectors: list[SectorImpact] = []
         for k_np in order:
             k = int(k_np)

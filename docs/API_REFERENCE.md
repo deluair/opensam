@@ -45,7 +45,7 @@ Run a regional Type I + Type SAM impact shock.
 | `price_basis` | `PriceBasis` | `"producer"` | `"producer"` (factory/service gate) or `"purchaser"` (auto-unmargined via BEA 2017 tables). |
 | `demand_channel` | `DemandChannel` | `"auto"` | BEA margin channel when `price_basis="purchaser"`: `"auto"`, `"pce"`, or `"equipment"`. |
 | `crowding_out` | `bool` | `False` | Enable CGE-Lite labor-market crowding-out bounds (Bartik 2012). |
-| `unemployment_rate` | `float` | `0.038` | Regional unemployment rate for CGE-Lite crowding-out, in `(0, 0.5)`. |
+| `unemployment_rate` | `float` | `0.038` | Regional unemployment rate for CGE-Lite crowding-out, in `[0.005, 0.35]`. |
 | `mrio` | `str \| Sequence[str] \| None` | `None` | Optional spillover county FIPS code(s) for MRIO. |
 | `uncertainty` | `bool` | `False` | Enable Monte Carlo 90% confidence intervals. |
 | `mc_draws` | `int` | `80` | Monte Carlo draws when `uncertainty=True`. |
@@ -200,7 +200,7 @@ Run a single-sector regional impact shock. Body is a `ShockRequest`
 | `price_basis` | `"producer" \| "purchaser"` | `"producer"` | Auto-unmargins purchaser-price output shocks via BEA 2017 tables. |
 | `demand_channel` | `"auto" \| "pce" \| "equipment"` | `"auto"` | BEA final-demand margin channel. |
 | `apply_crowding_out` | `bool` | `False` | Apply CGE-Lite labor-market crowding-out bounds. |
-| `unemployment_rate` | `float` | `0.038` | In `(0, 0.5)`. |
+| `unemployment_rate` | `float` | `0.038` | In `[0.005, 0.35]`. |
 
 **Response**: `ShockResult` (`direct`, `indirect`, `induced`, `total`
 `ImpactBreakdown`s; Type I/Type SAM multipliers; `fiscal`, `environment`,
@@ -499,7 +499,7 @@ Monte Carlo options.
 | `price_basis` | string | `producer` \| `purchaser`, default `producer` | no |
 | `demand_channel` | string | `auto` \| `pce` \| `equipment`, default `auto` | no |
 | `apply_crowding_out` | boolean | default false | no |
-| `unemployment_rate` | number | (0.0, 0.5), default 0.038 | no |
+| `unemployment_rate` | number | [0.005, 0.35], default 0.038 | no |
 
 #### `run_composite_scenario`
 

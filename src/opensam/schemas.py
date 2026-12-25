@@ -163,7 +163,7 @@ class ShockRequest(BaseModel):
     price_basis: PriceBasis = "producer"
     demand_channel: DemandChannel = "auto"
     apply_crowding_out: bool = False
-    unemployment_rate: float = Field(0.038, gt=0.0, lt=0.5, allow_inf_nan=False)
+    unemployment_rate: float = Field(0.038, ge=0.005, le=0.35, allow_inf_nan=False)
 
 
 class CountySpillover(BaseModel):

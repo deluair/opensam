@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -202,8 +203,8 @@ class NationalIOModel:
             shock_type: One of 'output', 'employment', 'labor_income'.
             top_n: Number of top affected supply-chain sectors to include.
         """
-        if amount <= 0.0:
-            raise ValueError(f"Shock amount must be positive, got {amount}")
+        if not math.isfinite(amount) or amount <= 0.0:
+            raise ValueError(f"Shock amount must be finite and positive, got {amount!r}")
 
         idx = self.sector_index(sector_code)
         info = self.sectors[sector_code]
@@ -266,7 +267,8 @@ class NationalIOModel:
             else 0.0
         )
 
-        order = np.argsort(-total_out_vec)[:top_n]
+        limit_n = max(0, int(top_n))
+        order = np.argsort(-total_out_vec)[:limit_n]
         top_sectors = []
         for k in order:
             tot_k = float(total_out_vec[k])

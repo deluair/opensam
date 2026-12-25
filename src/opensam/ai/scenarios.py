@@ -764,11 +764,12 @@ def run_composite_scenario(
             source=env_source or "US EPA Supply Chain GHG Emission Factors v1.3.0",
         )
 
+    limit_n = max(0, int(top_n_sectors))
     top_sectors = sorted(
         (SectorImpact(**v) for v in sector_acc.values()),
         key=lambda s: abs(s.total_output),
         reverse=True,
-    )[:top_n_sectors]
+    )[:limit_n]
 
     mrio_spillovers = sorted(
         (CountySpillover(**v) for v in mrio_acc.values()),

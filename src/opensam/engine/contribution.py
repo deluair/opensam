@@ -134,6 +134,8 @@ def _compute_ghosh_forward_linkage(
     """
     if target_idxs.size == 0 or rest_idxs.size == 0:
         return 0.0
+    if not np.all(np.isfinite(A_reg)) or not np.all(np.isfinite(output)):
+        raise ValueError("A_reg and output must contain finite values.")
 
     # Regional intermediate flows Z[i, j] = A_reg[i, j] * x[j]
     z_reg = A_reg * output[np.newaxis, :]
@@ -165,7 +167,7 @@ def _compute_ghosh_forward_linkage(
         ghosh_row_sums = np.linalg.solve(eye_r - b_rr, ones_r)
     except np.linalg.LinAlgError:
         ghosh_row_sums = ones_r
-    if not np.all(np.isfinite(ghosh_row_sums)):
+    if not np.all(np.isfinite(ghosh_row_sums)) or np.any(ghosh_row_sums < 1.0 - 1e-6):
         ghosh_row_sums = ones_r
     ghosh_row_sums = np.maximum(ghosh_row_sums, 1.0)
 
@@ -359,7 +361,8 @@ def compute_contribution_from_sam(
 
     # Top supported non-target sectors (downstream/upstream & induced) sorted by total output
     x_supported = np.where(target_mask, 0.0, x_total)
-    order = np.argsort(-x_supported)[:top_n]
+    limit_n = max(0, int(top_n))
+    order = np.argsort(-x_supported)[:limit_n]
     top_supported: list[SectorImpact] = []
     for k_np in order:
         k = int(k_np)

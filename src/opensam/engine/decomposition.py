@@ -25,6 +25,7 @@ Primary references:
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -131,7 +132,7 @@ def region_suppression_share(
             if county_weights is not None and idx < len(county_weights)
             else 1.0
         )
-        weights.append(max(w, 1e-6))
+        weights.append(max(w, 1e-6) if math.isfinite(w) else 1.0)
 
     if not vals:
         return 0.15
@@ -194,6 +195,8 @@ def extract_supply_chain_paths(
         ``share_of_indirect_pct``.
     """
     n = A_reg.shape[0]
+    if not math.isfinite(direct_output_usd):
+        raise ValueError(f"direct_output_usd must be finite, got {direct_output_usd!r}")
     if direct_output_usd <= 0.0 or top_k <= 0 or not (0 <= direct_idx < n):
         return []
 

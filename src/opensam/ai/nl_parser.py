@@ -676,7 +676,7 @@ def search_sectors(query: str, limit: int = 10) -> list[dict[str, Any]]:
     synonyms: dict[str, list[tuple[str, float]]] = idx["synonyms"]
 
     q_clean = query.strip()
-    if not q_clean:
+    if not q_clean or limit <= 0:
         return []
     q_lower = q_clean.lower()
 
@@ -780,34 +780,38 @@ _UNIT_MULTIPLIERS: dict[str, float] = {
     "trillion": 1e12,
 }
 
-# Matches: -$250M, $1.2B, $500k, $10,000,000, +$40 million, $100M/yr
+# Matches: -$250M, $1.2B, $1,250.50 million, $1,250.5M, $500k, $10,000,000, +$40 million
 _DOLLAR_PREFIX_RE = re.compile(
-    r"(?P<sign>[+-])?\s*\$\s*(?P<num>\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)"
+    r"(?P<sign>[+-])?\s*\$\s*(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
     r"\s*(?P<unit>trillion|billion|million|thousand|bn|mn|mm|k|m|b|t)?\b",
     re.IGNORECASE,
 )
 
-# Matches: 100 million dollars, -50M USD, 1.5 billion dollars
+# Matches: 100 million dollars, 1,250.5M USD, -50M USD, 1.5 billion dollars
 _DOLLAR_SUFFIX_RE = re.compile(
-    r"(?P<sign>[+-])?\s*(?P<num>\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)"
+    r"(?P<sign>[+-])?\s*(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
     r"\s*(?P<unit>trillion|billion|million|thousand|bn|mn|mm|k|m|b|t)?\s*"
     r"(?:us\s*)?(?:dollars?|usd)\b",
     re.IGNORECASE,
 )
 
-# Matches: +1,000 software jobs, -300 workers, 500 new jobs, 250 employees, 400 hires
+# Matches: +1,000 software jobs, 10k jobs, 1.5k workers, -300 workers, 500 new jobs
 _JOBS_RE = re.compile(
-    r"(?P<sign>[+-])?\s*(?P<num>\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)"
-    r"(?:\s+(?P<unit>k|thousand|million))?"
+    r"(?P<sign>[+-])?\s*(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+    r"(?:\s*(?P<unit>k|thousand|million)\b)?"
     r"(?:\s+[a-zA-Z/-]+){0,3}\s+"
     r"(?:jobs?|workers?|employees?|hires?|positions?|roles?|staff|fte|ftes)\b",
     re.IGNORECASE,
 )
 
+# Unicode minus / en-dash / non-breaking space normalization for sign & numeric parsing
+_UNICODE_NORM_TABLE = str.maketrans({"\u2212": "-", "\u2013": "-", "\u00a0": " "})
+
 
 def _parse_amount_and_type(prompt: str) -> dict[str, Any]:
     """Deterministically extract shock_type, signed amount, and matched text."""
-    p_lower = prompt.lower()
+    norm_prompt = prompt.translate(_UNICODE_NORM_TABLE)
+    p_lower = norm_prompt.lower()
     has_neg_cue = any(_phrase_in_text(cue, p_lower) for cue in _NEGATIVE_CUES)
     has_labor_cue = any(_phrase_in_text(cue, p_lower) for cue in _LABOR_INCOME_CUES)
 
@@ -817,8 +821,8 @@ def _parse_amount_and_type(prompt: str) -> dict[str, Any]:
             val *= _UNIT_MULTIPLIERS[unit_str.lower()]
         return val
 
-    # 1. Dollar prefix ($250M, $1.2B, $500k)
-    m = _DOLLAR_PREFIX_RE.search(prompt)
+    # 1. Dollar prefix ($250M, $1.2B, $1,250.5M, $500k)
+    m = _DOLLAR_PREFIX_RE.search(norm_prompt)
     if m:
         mag = _to_number(m.group("num"), m.group("unit"))
         explicit_sign = m.group("sign")
@@ -833,7 +837,7 @@ def _parse_amount_and_type(prompt: str) -> dict[str, Any]:
         }
 
     # 2. Dollar suffix (100 million dollars, 50M USD)
-    m = _DOLLAR_SUFFIX_RE.search(prompt)
+    m = _DOLLAR_SUFFIX_RE.search(norm_prompt)
     if m:
         mag = _to_number(m.group("num"), m.group("unit"))
         explicit_sign = m.group("sign")
@@ -847,8 +851,8 @@ def _parse_amount_and_type(prompt: str) -> dict[str, Any]:
             "amount_defaulted": False,
         }
 
-    # 3. Job / worker counts (+1,000 software jobs, -300 workers)
-    m = _JOBS_RE.search(prompt)
+    # 3. Job / worker counts (+1,000 software jobs, 10k jobs, -300 workers)
+    m = _JOBS_RE.search(norm_prompt)
     if m:
         mag = _to_number(m.group("num"), m.group("unit"))
         explicit_sign = m.group("sign")

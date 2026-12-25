@@ -57,6 +57,11 @@ def compute_distance_matrix(
     Returns:
         Symmetric ``(R, R)`` float64 matrix of strictly positive distances in km.
     """
+    if not math.isfinite(circuity) or circuity <= 0.0:
+        raise ValueError(f"circuity must be finite and positive, got {circuity!r}")
+    if not math.isfinite(min_internal_km) or min_internal_km <= 0.0:
+        raise ValueError(f"min_internal_km must be finite and positive, got {min_internal_km!r}")
+
     if len(fips_list) == 0:
         return np.empty((0, 0), dtype=np.float64)
 
@@ -66,9 +71,18 @@ def compute_distance_matrix(
         raise KeyError(f"County FIPS missing from geography table: {missing[:10]}")
 
     sub = geo_indexed.loc[list(fips_list)]
-    lat_rad = np.deg2rad(sub["lat"].to_numpy(dtype=np.float64))
-    lon_rad = np.deg2rad(sub["lon"].to_numpy(dtype=np.float64))
-    area_sqmi = np.maximum(sub["land_area_sqmi"].to_numpy(dtype=np.float64), 0.0)
+    lat_deg = sub["lat"].to_numpy(dtype=np.float64)
+    lon_deg = sub["lon"].to_numpy(dtype=np.float64)
+    area_raw = sub["land_area_sqmi"].to_numpy(dtype=np.float64)
+    if (
+        not np.all(np.isfinite(lat_deg))
+        or not np.all(np.isfinite(lon_deg))
+        or not np.all(np.isfinite(area_raw))
+    ):
+        raise ValueError("Geography table contains non-finite lat, lon, or land_area_sqmi values.")
+    lat_rad = np.deg2rad(lat_deg)
+    lon_rad = np.deg2rad(lon_deg)
+    area_sqmi = np.maximum(area_raw, 0.0)
 
     dlat = lat_rad[:, None] - lat_rad[None, :]
     dlon = lon_rad[:, None] - lon_rad[None, :]
@@ -338,6 +352,16 @@ def solve_doubly_constrained_gravity(
         raise ValueError("Distance matrix dist_km must be finite and strictly positive.")
     if not np.all(np.isfinite(supply_arr)) or not np.all(np.isfinite(demand_arr)):
         raise ValueError("Supply and demand vectors must be finite.")
+    if rous_supply is not None and (not math.isfinite(rous_supply) or rous_supply < 0.0):
+        raise ValueError(f"rous_supply must be finite and non-negative, got {rous_supply!r}")
+    if rous_demand is not None and (not math.isfinite(rous_demand) or rous_demand < 0.0):
+        raise ValueError(f"rous_demand must be finite and non-negative, got {rous_demand!r}")
+    if not math.isfinite(rous_dist_km) or rous_dist_km <= 0.0:
+        raise ValueError(f"rous_dist_km must be finite and positive, got {rous_dist_km!r}")
+    if not math.isfinite(rous_internal_dist_km) or rous_internal_dist_km <= 0.0:
+        raise ValueError(
+            f"rous_internal_dist_km must be finite and positive, got {rous_internal_dist_km!r}"
+        )
 
     s_ext, d_ext = _balance_rous_marginals(supply_arr, demand_arr, rous_supply, rous_demand)
     total_mass = float(s_ext.sum())
@@ -465,11 +489,31 @@ def compute_state_gravity_trade(
           ``sum_{i,j in G} T[i, j, c] / sum_{j in G} D[j, c]``.
     """
     r = len(state_fips_list)
-    s_mat = np.maximum(np.asarray(supply_matrix, dtype=np.float64), 0.0)
-    d_mat = np.maximum(np.asarray(demand_matrix, dtype=np.float64), 0.0)
+    s_raw = np.asarray(supply_matrix, dtype=np.float64)
+    d_raw = np.asarray(demand_matrix, dtype=np.float64)
+    rs_raw = np.asarray(rous_supply, dtype=np.float64)
+    rd_raw = np.asarray(rous_demand, dtype=np.float64)
+    if not math.isfinite(beta_scale) or beta_scale <= 0.0:
+        raise ValueError(f"beta_scale must be finite and strictly positive, got {beta_scale!r}")
+    if not math.isfinite(rous_dist_km) or rous_dist_km <= 0.0:
+        raise ValueError(f"rous_dist_km must be finite and positive, got {rous_dist_km!r}")
+    if not math.isfinite(rous_internal_dist_km) or rous_internal_dist_km <= 0.0:
+        raise ValueError(
+            f"rous_internal_dist_km must be finite and positive, got {rous_internal_dist_km!r}"
+        )
+    if (
+        not np.all(np.isfinite(s_raw))
+        or not np.all(np.isfinite(d_raw))
+        or not np.all(np.isfinite(rs_raw))
+        or not np.all(np.isfinite(rd_raw))
+    ):
+        raise ValueError("Supply, demand, and RoUS marginal arrays must be finite.")
+
+    s_mat = np.maximum(s_raw, 0.0)
+    d_mat = np.maximum(d_raw, 0.0)
     beta_vec = np.asarray(betas, dtype=np.float64) * float(beta_scale)
-    rs_vec = np.maximum(np.asarray(rous_supply, dtype=np.float64), 0.0)
-    rd_vec = np.maximum(np.asarray(rous_demand, dtype=np.float64), 0.0)
+    rs_vec = np.maximum(rs_raw, 0.0)
+    rd_vec = np.maximum(rd_raw, 0.0)
 
     n_sectors = s_mat.shape[1]
     if (
@@ -488,8 +532,6 @@ def compute_state_gravity_trade(
         raise ValueError("All scaled beta values must be finite and strictly positive.")
     if not np.all(np.isfinite(dist_km)) or np.any(dist_km <= 0.0):
         raise ValueError("Distance matrix dist_km must be finite and strictly positive.")
-    if not np.all(np.isfinite(s_mat)) or not np.all(np.isfinite(d_mat)):
-        raise ValueError("Supply and demand matrices must be finite.")
 
     # Build balanced (N, R+1) supply and demand marginals
     s_ext = np.empty((n_sectors, r + 1), dtype=np.float64)

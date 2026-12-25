@@ -24,18 +24,28 @@ import numpy as np
 import pandas as pd
 import pytest
 from pydantic import ValidationError
+from typer.testing import CliRunner
 
+from opensam.ai.mcp_server import handle_jsonrpc_message
+from opensam.ai.nl_parser import _parse_amount_and_type
 from opensam.ai.scenarios import CompositeScenario, SectorShockLeg, run_composite_scenario
+from opensam.cli import app as cli_app
+from opensam.client import OpenSAM
 from opensam.engine.contribution import (
     _compute_ghosh_forward_linkage,
     compute_contribution_from_sam,
 )
-from opensam.engine.decomposition import _path_multiplier, run_monte_carlo_uq
+from opensam.engine.decomposition import (
+    _path_multiplier,
+    extract_supply_chain_paths,
+    run_monte_carlo_uq,
+)
 from opensam.engine.dynamic import (
     CrowdingOutConfig,
     LifecyclePhase,
     LifecycleRequest,
     LifecycleSectorShock,
+    run_lifecycle_scenario,
 )
 from opensam.engine.environment import EnvironmentSatellite, build_epa_ghg_bea402_table
 from opensam.engine.fiscal import (
@@ -44,6 +54,7 @@ from opensam.engine.fiscal import (
     state_abbr_from_fips,
 )
 from opensam.engine.gravity_rpc import (
+    compute_distance_matrix,
     compute_state_gravity_trade,
     rpc_from_trade_matrix,
     sector_distance_decay,
@@ -62,6 +73,7 @@ from opensam.engine.regionalize import (
 )
 from opensam.engine.sam import (
     RegionalSAMEngine,
+    _resolve_direct_output_usd,
     build_closed_sam_system,
     compute_9bracket_household_closure,
 )
@@ -885,3 +897,430 @@ def test_ras_recovers_feasible_marginals_preserves_zeros_and_spa_jacobi_identity
         jacobi = float(np.linalg.det(b[np.ix_(comp, comp)]) / np.linalg.det(b))
         assert jacobi >= 1.0
         assert _path_multiplier(l_mat, p) == pytest.approx(jacobi, rel=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# 14. MRIO Hawkins-Simon Stability, Singular & Non-Convergence Guards
+# ---------------------------------------------------------------------------
+
+
+def test_mrio_dense_and_iterative_reject_supercritical_and_singular_systems() -> None:
+    """Supercritical or singular MRIO systems must raise ValueError, never silently clip to 0."""
+    pce = np.array([1.0], dtype=np.float64)
+    y_b = np.array([[100.0], [0.0]], dtype=np.float64)
+    comm = np.eye(2, dtype=np.float64) * 0.5
+    v_mat = np.ones((2, 1), dtype=np.float64) * 0.5
+    props = np.array([0.5, 0.5], dtype=np.float64)
+
+    # 1. Supercritical Type I block (rho(A_I) = 1.44 > 1)
+    ts_super = np.ones((2, 2, 1), dtype=np.float64) * 0.8
+    a_super = np.array([[0.9]], dtype=np.float64)
+    with pytest.raises(ValueError, match="Hawkins-Simon"):
+        _solve_mrio_dense(ts_super, a_super, comm, v_mat, props, pce, y_b)
+    with pytest.raises(ValueError, match="converge|Hawkins-Simon"):
+        _solve_mrio_iterative(ts_super, a_super, comm, v_mat, props, pce, y_b, max_iter=40)
+
+    # 2. Stable Type I (rho=0.56) but supercritical closed MRIO-SAM (rho > 1)
+    ts_ok = np.array([[[0.5], [0.2]], [[0.2], [0.5]]], dtype=np.float64)
+    a_ok = np.array([[0.8]], dtype=np.float64)
+    comm_hi = np.array([[0.7, 0.3], [0.3, 0.7]], dtype=np.float64)
+    v_hi = np.array([[0.9], [0.9]], dtype=np.float64)
+    props_hi = np.array([0.95, 0.95], dtype=np.float64)
+    with pytest.raises(ValueError, match="Hawkins-Simon"):
+        _solve_mrio_dense(ts_ok, a_ok, comm_hi, v_hi, props_hi, pce, y_b)
+    with pytest.raises(ValueError, match="converge|Hawkins-Simon"):
+        _solve_mrio_iterative(ts_ok, a_ok, comm_hi, v_hi, props_hi, pce, y_b, max_iter=40)
+
+    # 3. Exact singular Type I block (rho(A_I) == 1.0)
+    ts_sing = np.array([[[0.5], [0.5]], [[0.5], [0.5]]], dtype=np.float64)
+    a_sing = np.array([[1.0]], dtype=np.float64)
+    with pytest.raises(ValueError, match="singular|Hawkins-Simon"):
+        _solve_mrio_dense(ts_sing, a_sing, comm, v_mat, props, pce, y_b)
+
+    # 4. Non-finite shock / beta_scale rejection in solve_mrio_spillovers
+    with pytest.raises(ValueError, match="finite"):
+        solve_mrio_spillovers(object(), ["37183"], ["37063"], "541511", float("nan"))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Non-finite"):
+        solve_mrio_spillovers(
+            object(),  # type: ignore[arg-type]
+            ["37183"],
+            ["37063"],
+            "541511",
+            100.0,
+            sector_shocks={"541511": float("inf")},
+        )
+    with pytest.raises(ValueError, match="beta_scale"):
+        solve_mrio_spillovers(object(), ["37183"], ["37063"], "541511", 100.0, beta_scale=0.0)  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# 15. Gravity RoUS & Distance-Matrix Non-Finite / Non-Positive Guards
+# ---------------------------------------------------------------------------
+
+
+def test_gravity_rejects_nonfinite_rous_and_nonpositive_distances() -> None:
+    """Both single-sector and batched gravity solvers must reject NaN/Inf RoUS & bad distances."""
+    s = np.array([100.0, 50.0], dtype=np.float64)
+    d = np.array([80.0, 70.0], dtype=np.float64)
+    dist = np.array([[10.0, 30.0], [30.0, 10.0]], dtype=np.float64)
+
+    for bad_rous in (float("nan"), float("inf"), -10.0):
+        with pytest.raises(ValueError, match="rous_supply"):
+            solve_doubly_constrained_gravity(s, d, dist, beta=1.2, rous_supply=bad_rous)
+        with pytest.raises(ValueError, match="rous_demand"):
+            solve_doubly_constrained_gravity(s, d, dist, beta=1.2, rous_demand=bad_rous)
+
+    with pytest.raises(ValueError, match="rous_dist_km"):
+        solve_doubly_constrained_gravity(s, d, dist, beta=1.2, rous_dist_km=0.0)
+    with pytest.raises(ValueError, match="rous_internal_dist_km"):
+        solve_doubly_constrained_gravity(s, d, dist, beta=1.2, rous_internal_dist_km=-5.0)
+
+    # Batched state gravity must reject NaN/Inf RoUS marginals (never emit NaN RPCs)
+    for bad_vec in (np.array([float("nan")]), np.array([float("inf")])):
+        with pytest.raises(ValueError, match="finite"):
+            compute_state_gravity_trade(
+                ["37183", "37063"],
+                s[:, None],
+                d[:, None],
+                dist,
+                np.array([1.2]),
+                bad_vec,
+                np.array([1000.0]),
+            )
+    with pytest.raises(ValueError, match="beta_scale"):
+        compute_state_gravity_trade(
+            ["37183", "37063"],
+            s[:, None],
+            d[:, None],
+            dist,
+            np.array([1.2]),
+            np.array([1000.0]),
+            np.array([1000.0]),
+            beta_scale=float("nan"),
+        )
+
+    # Distance matrix rejects non-positive circuity/min_internal_km and NaN coordinates
+    geo_df = pd.DataFrame(
+        [
+            {"fips": "37183", "lat": 35.78, "lon": -78.64, "land_area_sqmi": 835.0},
+            {"fips": "37063", "lat": float("nan"), "lon": -78.90, "land_area_sqmi": 286.0},
+        ]
+    )
+    with pytest.raises(ValueError, match="circuity"):
+        compute_distance_matrix(geo_df.iloc[:1], ["37183"], circuity=0.0)
+    with pytest.raises(ValueError, match="min_internal_km"):
+        compute_distance_matrix(geo_df.iloc[:1], ["37183"], min_internal_km=-1.0)
+    with pytest.raises(ValueError, match="non-finite"):
+        compute_distance_matrix(geo_df, ["37183", "37063"])
+
+
+# ---------------------------------------------------------------------------
+# 16. NL Parser Comma-Decimals, Compact Job Units & Unicode Minus
+# ---------------------------------------------------------------------------
+
+
+def test_nl_parser_handles_comma_decimals_compact_k_jobs_and_unicode_minus() -> None:
+    """Verify exact parsing of comma-decimals, 10k/1.5k job suffixes, and U+2212 minus."""
+    r1 = _parse_amount_and_type("$1,250.50 million biotech expansion in Durham")
+    assert r1["shock_type"] == "output"
+    assert r1["amount"] == pytest.approx(1_250_500_000.0)
+    assert not r1["amount_defaulted"]
+
+    r2 = _parse_amount_and_type("$1,250.5M biotech expansion in Durham")
+    assert r2["amount"] == pytest.approx(1_250_500_000.0)
+
+    r3 = _parse_amount_and_type("1,500.5M USD software contract in Wake")
+    assert r3["amount"] == pytest.approx(1_500_500_000.0)
+
+    r4 = _parse_amount_and_type("10k software jobs in Wake")
+    assert r4["shock_type"] == "employment"
+    assert r4["amount"] == pytest.approx(10_000.0)
+    assert not r4["amount_defaulted"]
+
+    r5 = _parse_amount_and_type("1.5k workers in Durham")
+    assert r5["shock_type"] == "employment"
+    assert r5["amount"] == pytest.approx(1_500.0)
+
+    # Unicode minus (U+2212) and en-dash (U+2013) must parse as negative without cue words
+    r6 = _parse_amount_and_type("\u2212500 software jobs in Wake")
+    assert r6["shock_type"] == "employment"
+    assert r6["sign"] == -1
+    assert r6["amount"] == pytest.approx(-500.0)
+
+    r7 = _parse_amount_and_type("\u2212$250M biotech in Durham")
+    assert r7["shock_type"] == "output"
+    assert r7["sign"] == -1
+    assert r7["amount"] == pytest.approx(-250_000_000.0)
+
+    # Ensure word starting with 'm' ('manufacturing') is NOT misread as millions
+    r8 = _parse_amount_and_type("500 manufacturing jobs in Wake")
+    assert r8["shock_type"] == "employment"
+    assert r8["amount"] == pytest.approx(500.0)
+
+
+# ---------------------------------------------------------------------------
+# 17. ShockRequest <-> CrowdingOutConfig Unemployment Contract Alignment
+# ---------------------------------------------------------------------------
+
+
+def test_shock_request_and_crowding_out_unemployment_contract_alignment() -> None:
+    """Every unemployment_rate accepted by ShockRequest must be accepted by CrowdingOutConfig."""
+    for invalid_u in (0.0, 0.004, 0.36, 0.45, float("nan"), float("inf")):
+        with pytest.raises(ValidationError):
+            ShockRequest(
+                fips=["37183"],
+                sector_code="541511",
+                amount=100_000_000.0,
+                apply_crowding_out=True,
+                unemployment_rate=invalid_u,
+            )
+
+    model = _make_synthetic_regional_model(state_abbr="NC", fips="37183")
+
+    class _MiniReg:
+        def build_regional_io(self, *args, **kwargs):
+            return model
+
+    engine = RegionalSAMEngine(
+        regionalizer=_MiniReg(),  # type: ignore[arg-type]
+        env_satellite=object(),  # type: ignore[arg-type]
+    )
+    # Boundary endpoints [0.005, 0.35] must both solve cleanly end-to-end
+    res_tight = engine.solve_shock(
+        ShockRequest(
+            fips=["37183"],
+            sector_code="541511",
+            amount=100_000_000.0,
+            include_environment=False,
+            include_paths=False,
+            apply_crowding_out=True,
+            unemployment_rate=0.005,
+        )
+    )
+    res_slack = engine.solve_shock(
+        ShockRequest(
+            fips=["37183"],
+            sector_code="541511",
+            amount=100_000_000.0,
+            include_environment=False,
+            include_paths=False,
+            apply_crowding_out=True,
+            unemployment_rate=0.35,
+        )
+    )
+    assert res_tight.supply_constrained is not None
+    assert res_slack.supply_constrained is not None
+    assert (
+        res_tight.supply_constrained["crowding_out_factor_phi"]
+        > res_slack.supply_constrained["crowding_out_factor_phi"]
+    )
+
+
+# ---------------------------------------------------------------------------
+# 18. Lifecycle Validation Guard (No Mutation Bypass) & Gap-Year Accounting
+# ---------------------------------------------------------------------------
+
+
+def test_lifecycle_rejects_invalid_override_mutations_and_handles_gap_years() -> None:
+    """OpenSAM.lifecycle and run_lifecycle_scenario must block invalid overrides & handle gaps."""
+    model = _make_synthetic_regional_model(state_abbr="NC", fips="37183")
+    system = build_closed_sam_system(model)
+    facade = _InMemorySAMFacade(system)
+    sdk = OpenSAM(engine=facade)  # type: ignore[arg-type]
+
+    gap_req = LifecycleRequest(
+        name="Gap-Year Test Project",
+        fips=["37183"],
+        discount_rate=0.04,
+        include_supply_constraint=True,
+        include_environment=False,
+        phases=[
+            LifecyclePhase(
+                name="Year 1 CapEx",
+                phase_type="capex",
+                start_year=1,
+                end_year=1,
+                shocks=[LifecycleSectorShock(sector_code="233240", amount=50_000_000.0)],
+            ),
+            LifecyclePhase(
+                name="Years 3-4 OpEx",
+                phase_type="opex",
+                start_year=3,
+                end_year=4,
+                shocks=[LifecycleSectorShock(sector_code="541511", amount=25_000_000.0)],
+            ),
+        ],
+    )
+
+    # SDK overrides must validate discount_rate and unemployment_rate (no silent mutation bypass)
+    for bad_dr in (-1.0, -0.05, 0.30, float("nan"), float("inf")):
+        with pytest.raises((ValidationError, ValueError)):
+            sdk.lifecycle(gap_req, discount_rate=bad_dr)
+    for bad_u in (0.0, 0.001, 0.50, float("nan")):
+        with pytest.raises((ValidationError, ValueError)):
+            sdk.lifecycle(gap_req, unemployment_rate=bad_u)
+
+    # Even direct model_copy(update=...) passed into run_lifecycle_scenario must be rejected
+    bypassed = gap_req.model_copy(update={"discount_rate": -1.0})
+    with pytest.raises(ValidationError):
+        run_lifecycle_scenario(bypassed, engine=facade)  # type: ignore[arg-type]
+
+    # Valid gap-year run: Year 2 has 0 activity, exact NPV and job-year identities hold
+    res = sdk.lifecycle(gap_req, discount_rate=0.05, unemployment_rate=0.038)
+    assert res.horizon_years == 4
+    assert len(res.yearly) == 4
+    assert res.yearly[1].year == 2
+    assert res.yearly[1].active_phases == []
+    assert res.yearly[1].total.output == 0.0
+    assert res.yearly[1].temporary_jobs == 0.0
+    assert res.yearly[1].permanent_jobs == 0.0
+    assert res.npv_output == pytest.approx(sum(y.discounted_output for y in res.yearly), rel=1e-12)
+    assert res.cumulative_job_years == pytest.approx(
+        sum(y.total.employment for y in res.yearly), rel=1e-12
+    )
+    assert res.steady_state_permanent_jobs == pytest.approx(
+        0.5 * (res.yearly[2].permanent_jobs + res.yearly[3].permanent_jobs), rel=1e-12
+    )
+
+
+# ---------------------------------------------------------------------------
+# 19. Ghosh Forward Edge Cases, Finite Solver Guards & Non-Positive top_n
+# ---------------------------------------------------------------------------
+
+
+def test_ghosh_forward_and_solvers_guard_nan_inf_and_negative_top_n() -> None:
+    """Verify NaN/Inf rejection, singular Ghosh closed-loop fallback, and top_n <= 0 safety."""
+    model = _make_synthetic_regional_model(state_abbr="NC", fips="37183")
+    system = build_closed_sam_system(model)
+    facade = _InMemorySAMFacade(system)
+
+    # _resolve_direct_output_usd rejects NaN/Inf (previously slipped past <= 0.0)
+    for bad_amt in (0.0, -5.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            _resolve_direct_output_usd(model, 0, "output", bad_amt)
+
+    # extract_supply_chain_paths rejects non-finite shock and handles top_k <= 0
+    with pytest.raises(ValueError, match="finite"):
+        extract_supply_chain_paths(
+            model.A_reg, 0, float("nan"), model.codes, model.sector_names, L_type_i=model.L_type_i
+        )
+    assert (
+        extract_supply_chain_paths(
+            model.A_reg, 0, 1e6, model.codes, model.sector_names, L_type_i=model.L_type_i, top_k=-2
+        )
+        == []
+    )
+
+    # _spectral_radius_nonneg rejects non-square and non-finite inputs
+    with pytest.raises(ValueError, match="square"):
+        _spectral_radius_nonneg(np.ones((2, 3)))
+    with pytest.raises(ValueError, match="finite"):
+        _spectral_radius_nonneg(np.array([[0.1, float("nan")], [0.2, 0.1]]))
+
+    # LQ helpers reject non-finite totals and SLQ vectors
+    slq_ok = np.array([1.0, 0.5], dtype=np.float64)
+    with pytest.raises(ValueError, match="finite"):
+        compute_rpc_from_lq("flq", np.array([1.0, float("nan")]), slq_ok, slq_ok, 100.0, 1000.0)
+    with pytest.raises(ValueError, match="finite"):
+        compute_flq_matrix(slq_ok, float("inf"), 1000.0)
+
+    # Ghosh forward linkage handles exact closed loop in R and rejects NaN inputs
+    output_loop = np.array([100.0, 10.0, 10.0], dtype=np.float64)
+    z_loop = np.array([[0.0, 1.0, 0.0], [0.0, 0.0, 20.0], [0.0, 20.0, 0.0]], dtype=np.float64)
+    fl_loop = _compute_ghosh_forward_linkage(
+        z_loop / output_loop[None, :], output_loop, np.array([0]), np.array([1, 2])
+    )
+    assert fl_loop == pytest.approx(1.0, abs=1e-12)
+    with pytest.raises(ValueError, match="finite"):
+        _compute_ghosh_forward_linkage(
+            np.array([[0.0, float("nan")], [0.0, 0.0]]),
+            np.array([100.0, 100.0]),
+            np.array([0]),
+            np.array([1]),
+        )
+
+    # Negative top_n in compute_contribution_from_sam returns empty list, never N-1 items
+    contrib_neg = compute_contribution_from_sam(
+        system, ["325412"], engine=facade, include_environment=False, top_n=-1  # type: ignore[arg-type]
+    )
+    assert contrib_neg.top_supported_sectors == []
+
+
+# ---------------------------------------------------------------------------
+# 20. CLI Adversarial Input Hygiene (Clean Exit Codes, Zero Tracebacks)
+# ---------------------------------------------------------------------------
+
+
+def test_cli_adversarial_errors_exit_cleanly_without_tracebacks() -> None:
+    """Invalid CLI flags must produce clean exit code 2 errors, not raw Python tracebacks."""
+    cli_runner = CliRunner()
+    cases = [
+        ["shock", "--fips", "37183", "--sector", "541511", "--output", "1000", "--unemployment", "0.45"],
+        ["shock", "--fips", "37183", "--sector", "541511", "--output", "1000", "--flq-delta", "1.5"],
+        ["shock", "--fips", "37183", "--sector", "541511", "--output", "1000", "--mc-draws", "5"],
+        ["shock", "--fips", "37183", "--sector", "541511", "--output", "nan"],
+        ["lifecycle", "--preset", "ai_datacenter_10yr", "--discount-rate", "-0.5"],
+        ["lifecycle", "--preset", "ai_datacenter_10yr", "--unemployment", "0.50"],
+        ["sectors", "--limit", "-1"],
+        ["counties", "--limit", "0"],
+        ["build", "--state", "ZZ"],
+    ]
+    for argv in cases:
+        res = cli_runner.invoke(cli_app, argv)
+        assert res.exit_code == 2, f"Expected exit_code=2 for {argv}, got {res.exit_code}: {res.output}"
+        assert res.exception is None or isinstance(res.exception, SystemExit)
+        assert "Traceback" not in res.output
+
+
+# ---------------------------------------------------------------------------
+# 21. MCP Invalid Numeric Overrides & Strict JSON-RPC 2.0 Error Handling
+# ---------------------------------------------------------------------------
+
+
+def test_mcp_lifecycle_and_contribution_reject_invalid_numeric_overrides() -> None:
+    """MCP tools must reject invalid discount_rate/unemployment_rate/flq_delta cleanly."""
+    bad_calls = [
+        (
+            "run_lifecycle_scenario",
+            {"preset_id": "ai_datacenter_10yr", "discount_rate": -0.5},
+        ),
+        (
+            "run_lifecycle_scenario",
+            {"preset_id": "ai_datacenter_10yr", "unemployment_rate": 0.60},
+        ),
+        (
+            "run_lifecycle_scenario",
+            {"preset_id": "ai_datacenter_10yr", "discount_rate": float("nan")},
+        ),
+        (
+            "run_industry_contribution",
+            {"fips": ["37063"], "sector_codes": ["325412"], "flq_delta": 1.5},
+        ),
+        (
+            "run_industry_contribution",
+            {"fips": ["37063"], "sector_codes": ["325412"], "flq_delta": float("nan")},
+        ),
+        (
+            "run_economic_impact",
+            {
+                "fips": ["37183"],
+                "sector_code": "541511",
+                "amount": 100_000_000.0,
+                "apply_crowding_out": True,
+                "unemployment_rate": 0.40,
+            },
+        ),
+    ]
+    for idx, (tool_name, tool_args) in enumerate(bad_calls, start=1):
+        resp = handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": idx,
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": tool_args},
+            }
+        )
+        assert resp is not None
+        assert "result" in resp, f"Expected structured tool error for {tool_name}: {resp}"
+        assert resp["result"]["isError"] is True
+        assert resp["result"]["structuredContent"]["tool"] == tool_name

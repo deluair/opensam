@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,6 +40,7 @@ from opensam.ai.scenarios import (
 from opensam.engine.contribution import run_industry_contribution
 from opensam.engine.dynamic import (
     LIFECYCLE_PRESETS,
+    CrowdingOutConfig,
     LifecycleRequest,
     get_lifecycle_preset,
     run_lifecycle_scenario,
@@ -237,8 +239,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 },
                 "unemployment_rate": {
                     "type": "number",
-                    "exclusiveMinimum": 0.0,
-                    "exclusiveMaximum": 0.5,
+                    "minimum": 0.005,
+                    "maximum": 0.35,
                     "default": 0.038,
                     "description": "Regional unemployment rate for CGE-Lite crowding-out (default 0.038).",
                 },
@@ -1031,6 +1033,8 @@ def _tool_run_industry_contribution(args: dict[str, Any]) -> dict[str, Any]:
     sector_list = [str(s).strip() for s in raw_sectors]
     rpc_method = str(args.get("rpc_method", "gravity")).strip().lower()
     flq_delta = float(args.get("flq_delta", 0.25))
+    if not math.isfinite(flq_delta) or not (0.0 < flq_delta < 1.0):
+        raise ValueError(f"'flq_delta' must be finite and in (0, 1), got {flq_delta!r}.")
     include_environment = bool(args.get("include_environment", True))
     top_n = max(1, min(int(args.get("top_n", 15)), 50))
 
@@ -1070,12 +1074,13 @@ def _tool_run_lifecycle_scenario(args: dict[str, Any]) -> dict[str, Any]:
     if "apply_crowding_out" in args and args["apply_crowding_out"] is not None:
         spec.include_supply_constraint = bool(args["apply_crowding_out"])
     if "unemployment_rate" in args and args["unemployment_rate"] is not None:
-        spec.crowding_out_config = spec.crowding_out_config.model_copy(
-            update={"unemployment_rate": float(args["unemployment_rate"])}
-        )
+        cfg_data = spec.crowding_out_config.model_dump()
+        cfg_data["unemployment_rate"] = float(args["unemployment_rate"])
+        spec.crowding_out_config = CrowdingOutConfig.model_validate(cfg_data)
     if "include_environment" in args and args["include_environment"] is not None:
         spec.include_environment = bool(args["include_environment"])
 
+    spec = LifecycleRequest.model_validate(spec.model_dump())
     res = run_lifecycle_scenario(spec)
     return res.model_dump()
 
@@ -1271,7 +1276,7 @@ def handle_jsonrpc_message(
         return _jsonrpc_ok(
             msg_id,
             {
-                "content": [{"type": "text", "text": json.dumps(payload, indent=2)}],
+                "content": [{"type": "text", "text": json.dumps(payload, indent=2, allow_nan=False)}],
                 "structuredContent": payload,
                 "isError": False,
             },

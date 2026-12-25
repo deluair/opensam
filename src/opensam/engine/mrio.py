@@ -25,6 +25,7 @@ equal to the origin county's standalone impact.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
@@ -50,6 +51,8 @@ def _align_commuting_matrix(
     SAM closure while strictly preserving column-sum feasibility ``sum_h W[h, w] <= 1.0``.
     """
     r = comm_shares.shape[0]
+    if not np.all(np.isfinite(comm_shares)) or not np.all(np.isfinite(macro_retentions)):
+        raise ValueError("Commuting shares and macro retention rates must be finite.")
     w_mat = np.clip(comm_shares.astype(np.float64, copy=True), 0.0, 1.0)
     for col in range(r):
         diag_target = float(np.clip(macro_retentions[col], 0.05, 1.0))
@@ -84,8 +87,21 @@ def _solve_mrio_dense(
             a_i[r0:r1, c0:c1] = trade_shares[row_r, col_s, :, None] * a_dom
 
     y_flat = y_blocks.reshape(rn)
+    y_scale = max(float(np.abs(y_flat).sum()), 1.0)
+    nonneg_tol = -1e-6 * y_scale
     i_rn = np.eye(rn, dtype=np.float64)
-    x_i_flat = np.linalg.solve(i_rn - a_i, y_flat)
+    try:
+        x_i_flat = np.linalg.solve(i_rn - a_i, y_flat)
+    except np.linalg.LinAlgError as exc:
+        raise ValueError(
+            "Coupled MRIO Type I system is singular (violates Hawkins-Simon stability)."
+        ) from exc
+    if not np.all(np.isfinite(x_i_flat)) or (
+        np.all(y_flat >= 0.0) and float(np.min(x_i_flat)) < nonneg_tol
+    ):
+        raise ValueError(
+            "Coupled MRIO Type I system violates Hawkins-Simon stability (rho(A_MRIO) >= 1)."
+        )
     x_i = np.maximum(x_i_flat, 0.0).reshape(r, n)
 
     # 2. Build (R*N + R, R*N + R) closed MRIO-SAM system (I - A_SAM)
@@ -107,7 +123,18 @@ def _solve_mrio_dense(
 
     rhs_sam = np.zeros(rn + r, dtype=np.float64)
     rhs_sam[:rn] = y_flat
-    z_sam = np.linalg.solve(m_sys, rhs_sam)
+    try:
+        z_sam = np.linalg.solve(m_sys, rhs_sam)
+    except np.linalg.LinAlgError as exc:
+        raise ValueError(
+            "Closed MRIO-SAM system is singular (violates Hawkins-Simon stability)."
+        ) from exc
+    if not np.all(np.isfinite(z_sam)) or (
+        np.all(y_flat >= 0.0) and float(np.min(z_sam)) < nonneg_tol
+    ):
+        raise ValueError(
+            "Closed MRIO-SAM system violates Hawkins-Simon stability (rho(A_MRIO_SAM) >= 1)."
+        )
     x_sam = np.maximum(z_sam[:rn], 0.0).reshape(r, n)
     return x_i, x_sam
 
@@ -127,18 +154,30 @@ def _solve_mrio_iterative(
     """Matrix-free Neumann fixed-point solver for large multi-county MRIO (R > 8)."""
     # Type I: x_{k+1}[r, i] = y[r, i] + sum_s t[r, s, i] * (A_dom @ x_k[s])[i]
     x_i = y_blocks.copy()
-    y_scale = max(float(y_blocks.sum()), 1.0)
+    y_scale = max(float(np.abs(y_blocks).sum()), 1.0)
+    converged_i = False
     for _ in range(max_iter):
         ax = x_i @ a_dom.T  # (R, N) where ax[s, :] = A_dom @ x[s, :]
         x_next = y_blocks + np.einsum("rsi,si->ri", trade_shares, ax)
+        if not np.all(np.isfinite(x_next)):
+            raise ValueError(
+                "Iterative MRIO Type I solver diverged (violates Hawkins-Simon stability)."
+            )
         if float(np.max(np.abs(x_next - x_i))) <= tol * y_scale:
             x_i = x_next
+            converged_i = True
             break
         x_i = x_next
+    if not converged_i:
+        raise ValueError(
+            f"Iterative MRIO Type I solver failed to converge within {max_iter} iterations "
+            "(possible Hawkins-Simon stability violation rho >= 1)."
+        )
     x_i = np.maximum(x_i, 0.0)
 
     # Closed MRIO-SAM: couple LODES commuting + household consumption
     x_sam = x_i.copy()
+    converged_sam = False
     for _ in range(max_iter):
         ax = x_sam @ a_dom.T  # (R, N)
         # Workplace earnings by county s: earn[s] = v_s . x_sam[s]
@@ -150,10 +189,20 @@ def _solve_mrio_iterative(
         # Inter-county household purchases: sum_s t[r, s, i] * pce_shares[i] * hh_pce[s]
         pce_demand = np.einsum("rsi,s->ri", trade_shares, hh_pce) * pce_shares[None, :]
         x_next = y_blocks + np.einsum("rsi,si->ri", trade_shares, ax) + pce_demand
+        if not np.all(np.isfinite(x_next)):
+            raise ValueError(
+                "Iterative closed MRIO-SAM solver diverged (violates Hawkins-Simon stability)."
+            )
         if float(np.max(np.abs(x_next - x_sam))) <= tol * y_scale:
             x_sam = x_next
+            converged_sam = True
             break
         x_sam = x_next
+    if not converged_sam:
+        raise ValueError(
+            f"Iterative closed MRIO-SAM solver failed to converge within {max_iter} iterations "
+            "(possible Hawkins-Simon stability violation rho >= 1)."
+        )
     x_sam = np.maximum(x_sam, 0.0)
     return x_i, x_sam
 
@@ -191,13 +240,22 @@ def solve_mrio_spillovers(
         (``via_supply_chain_output``) and LODES8 commuting + household induced flows
         (``via_commuting_output``).
     """
+    if not math.isfinite(beta_scale) or beta_scale <= 0.0:
+        raise ValueError(f"beta_scale must be finite and strictly positive, got {beta_scale!r}")
+
     if sector_shocks is not None:
-        clean_shocks = {
-            str(k).strip(): float(v) for k, v in sector_shocks.items() if float(v) > 0.0
-        }
+        clean_shocks: dict[str, float] = {}
+        for k, v in sector_shocks.items():
+            fv = float(v)
+            if not math.isfinite(fv):
+                raise ValueError(f"Non-finite shock amount for sector {k!r}: {v!r}")
+            if fv > 0.0:
+                clean_shocks[str(k).strip()] = fv
         if not clean_shocks:
             return []
     else:
+        if not math.isfinite(direct_output_usd):
+            raise ValueError(f"direct_output_usd must be finite, got {direct_output_usd!r}")
         if direct_output_usd <= 0.0:
             return []
         clean_shocks = {str(sector_code).strip(): float(direct_output_usd)}
