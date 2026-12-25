@@ -17,6 +17,8 @@ OpenSAM core engine:
 
 from __future__ import annotations
 
+import dataclasses
+
 import duckdb
 import numpy as np
 import pandas as pd
@@ -28,7 +30,7 @@ from opensam.engine.contribution import (
     _compute_ghosh_forward_linkage,
     compute_contribution_from_sam,
 )
-from opensam.engine.decomposition import run_monte_carlo_uq
+from opensam.engine.decomposition import _path_multiplier, run_monte_carlo_uq
 from opensam.engine.dynamic import (
     CrowdingOutConfig,
     LifecyclePhase,
@@ -752,3 +754,134 @@ def test_margins_conservation_unsuppress_dedup_ras_and_schema_guards() -> None:
         solver_fn=lambda req: pytest.fail("Should not call solver for zero-amount leg"),
     )
     assert zero_tx.fiscal.state_abbr == "TX"
+
+
+# ---------------------------------------------------------------------------
+# 11. Pyatt & Round (1979) Closed-SAM Multiplier Decomposition
+# ---------------------------------------------------------------------------
+
+
+def test_pyatt_round_multiplicative_and_additive_decomposition_of_closed_sam() -> None:
+    """M_SAM = M3 M2 M1 and M - I = (M1 - I) + (M2 - I) M1 + (M3 - I) M2 M1 to 1e-12."""
+    model = _make_synthetic_regional_model(state_abbr="NC", commuting_retention=0.55)
+    system = build_closed_sam_system(model)
+    a = system.A_sam
+    dim = a.shape[0]
+    n = len(model.codes)
+    eye = np.eye(dim)
+
+    # Transfer block A0 = diag(A_reg, A_HH = 0); open-loop block A* = M1 (A - A0)
+    a0 = np.zeros_like(a)
+    a0[:n, :n] = a[:n, :n]
+    m1 = np.linalg.inv(eye - a0)
+    a_star = m1 @ (a - a0)
+    m2 = eye + a_star
+    m3 = np.linalg.inv(eye - a_star @ a_star)
+
+    assert np.max(np.abs(m3 @ m2 @ m1 - system.M_sam)) < 1e-12
+    additive = (m1 - eye) + (m2 - eye) @ m1 + (m3 - eye) @ m2 @ m1
+    assert np.max(np.abs(additive - (system.M_sam - eye))) < 1e-12
+
+    # Each effect is non-negative, and the closed-loop component M3 is the household loop
+    for block in (m1 - eye, (m2 - eye) @ m1, (m3 - eye) @ m2 @ m1):
+        assert np.min(block) > -1e-12
+    assert np.allclose(m1[:n, :n], model.L_type_i, rtol=1e-12, atol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# 12. Closed-SAM Hawkins-Simon Guard on Near-Singular / Unstable Regional Blocks
+# ---------------------------------------------------------------------------
+
+
+def _near_singular_model(rho_target: float):
+    """Synthetic model whose regional block sits at rho(A_reg) = rho_target (full RPC)."""
+    base = _make_synthetic_regional_model(state_abbr="NC", commuting_retention=0.55)
+    n = len(base.codes)
+    a_reg = base.A_dom_nat * (rho_target / _spectral_radius_nonneg(base.A_dom_nat))
+    l_i = np.linalg.solve(np.eye(n) - a_reg, np.eye(n)) if rho_target < 1.0 else base.L_type_i
+    return dataclasses.replace(
+        base,
+        rpc=np.ones(n),
+        A_reg=a_reg,
+        L_type_i=l_i,
+        regional_pce_vector=base.pce_shares.copy(),
+        spectral_radius=float(rho_target),
+    )
+
+
+@pytest.mark.parametrize("rho_reg", [0.95, 0.99])
+def test_closed_sam_guard_restores_hawkins_simon_on_near_singular_block(rho_reg: float) -> None:
+    """The household-closure rescale must leave rho(A_SAM) < 1 and a valid inverse.
+
+    Regression: scaling C_H by 0.98 / rho(A_SAM) is not exact (rho is nonlinear in C_H),
+    so for rho(A_reg) = 0.99 the old guard left rho(A_SAM) = 1.06 and returned a clipped,
+    all-zero Type SAM block below the Type I multipliers.
+    """
+    model = _near_singular_model(rho_reg)
+    n = len(model.codes)
+    unguarded = np.zeros((n + 9, n + 9))
+    hh = compute_9bracket_household_closure(model)
+    unguarded[:n, :n] = model.A_reg
+    unguarded[n:, :n] = np.outer(
+        hh.income_weights, model.commuting_retention_rate * model.labor_income_per_output
+    )
+    unguarded[:n, n:] = np.outer(model.regional_pce_vector, hh.gross_pce_propensity)
+    assert float(np.max(np.abs(np.linalg.eigvals(unguarded)))) > 1.0  # guard must fire
+
+    system = build_closed_sam_system(model)
+    dim = system.A_sam.shape[0]
+
+    true_rho = float(np.max(np.abs(np.linalg.eigvals(system.A_sam))))
+    expected_target = 0.98 if rho_reg < 0.98 else 0.5 * (rho_reg + 0.999)
+    assert true_rho == pytest.approx(expected_target, abs=1e-8)
+    assert system.spectral_radius_sam == pytest.approx(true_rho, abs=1e-6)
+    assert true_rho < 0.999
+
+    resid = np.max(np.abs((np.eye(dim) - system.A_sam) @ system.M_sam - np.eye(dim)))
+    assert resid < 1e-8 * float(np.abs(system.M_sam).max())
+    assert np.all(system.M_sam[:n, :n].sum(axis=0) > model.L_type_i.sum(axis=0))
+    # Only C_H is rescaled; A_reg and V_H are untouched.
+    assert np.array_equal(system.A_sam[:n, :n], model.A_reg)
+    assert np.all(system.A_sam[:n, n:] <= unguarded[:n, n:] + 1e-15)
+    assert np.array_equal(system.A_sam[n:, :n], unguarded[n:, :n])
+
+
+def test_closed_sam_rejects_regional_block_violating_hawkins_simon() -> None:
+    with pytest.raises(ValueError, match="Hawkins-Simon"):
+        build_closed_sam_system(_near_singular_model(1.02))
+
+
+# ---------------------------------------------------------------------------
+# 13. RAS Zero Preservation & SPA Jacobi Path Multiplier Identity (randomized)
+# ---------------------------------------------------------------------------
+
+
+def test_ras_recovers_feasible_marginals_preserves_zeros_and_spa_jacobi_identity() -> None:
+    rng = np.random.default_rng(20261225)
+    for _ in range(25):
+        n_r, n_c = (int(v) for v in rng.integers(3, 20, size=2))
+        seed = rng.random((n_r, n_c)) * (rng.random((n_r, n_c)) < 0.6)
+        truth = (
+            seed
+            * rng.uniform(0.5, 2.0, size=n_r)[:, None]
+            * rng.uniform(0.5, 2.0, size=n_c)[None, :]
+        )
+        z, _, err = _ras_balance(
+            seed, truth.sum(axis=1), truth.sum(axis=0), tol=1e-10, max_iter=5000
+        )
+        assert err < 1e-10
+        assert np.all(z[seed == 0.0] == 0.0)
+        assert np.all(z >= 0.0)
+
+    # Defourny-Thorbecke path multiplier M_p = det((I-A)[p^c, p^c]) / det(I-A) = det(L[p, p])
+    for _ in range(25):
+        n = int(rng.integers(4, 10))
+        a = rng.random((n, n))
+        a *= rng.uniform(0.2, 0.9) / a.sum(axis=0).max()
+        b = np.eye(n) - a
+        l_mat = np.linalg.inv(b)
+        p = tuple(int(v) for v in rng.choice(n, size=int(rng.integers(1, 4)), replace=False))
+        comp = [i for i in range(n) if i not in p]
+        jacobi = float(np.linalg.det(b[np.ix_(comp, comp)]) / np.linalg.det(b))
+        assert jacobi >= 1.0
+        assert _path_multiplier(l_mat, p) == pytest.approx(jacobi, rel=1e-12)

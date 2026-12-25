@@ -4,6 +4,25 @@ All notable changes to OpenSAM are documented in this file. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Closed-SAM Hawkins-Simon guard.** When `rho(A_SAM) >= 0.999`, the household
+  consumption block `C_H` was scaled by `0.98 / rho(A_SAM)`. The spectral radius is
+  not linear in `C_H`, so a near-singular regional block (e.g. `rho(A_reg) = 0.99`)
+  kept `rho(A_SAM) = 1.06`; the inverse then had negative entries that were clipped
+  to zero, returning Type SAM multipliers below Type I with no error. The guard now
+  applies the exact Schur-complement scale `r / rho(V_H (rI - A_reg)^(-1) C_H)`, and
+  a regional block with `rho(A_reg) >= 0.999` raises `ValueError`.
+
+### Added
+
+- Invariant tests for the Pyatt & Round (1979) multiplicative and additive
+  decomposition of `M_SAM`, the near-singular and unstable closed-SAM guard, RAS
+  zero preservation on random feasible marginals, and the Defourny-Thorbecke
+  Jacobi path-multiplier identity.
+
 ## [0.2.0] - 2026-12-14
 
 Multi-state release: six flagship US jurisdictions built (CA, DC, NC, NY, TN, TX

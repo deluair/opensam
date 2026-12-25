@@ -232,6 +232,40 @@ def compute_9bracket_household_closure(model: RegionalModelData) -> HouseholdClo
     )
 
 
+_RHO_SAM_GUARD: float = 0.999
+_RHO_SAM_TARGET: float = 0.98
+
+
+def _household_closure_scale(
+    a_reg: np.ndarray,
+    v_h: np.ndarray,
+    c_h: np.ndarray,
+    target: float = _RHO_SAM_TARGET,
+) -> float:
+    """Exact factor ``s`` on ``C_H`` that places ``rho([[A_reg, s C_H], [V_H, 0]])`` at a target.
+
+    For non-negative blocks, ``rI - A_SAM`` is a nonsingular M-matrix (``rho(A_SAM) < r``)
+    iff ``rho(A_reg) < r`` and the Schur complement ``rI - G_r`` is one, where
+    ``G_r = V_H (rI - A_reg)^(-1) C_H`` is the 9 x 9 household loop matrix. ``G_r`` is
+    linear in ``C_H``, so ``s = r / rho(G_r)`` gives ``rho(A_SAM) = r`` exactly. The target
+    ``r`` is ``0.98``, or halfway between ``rho(A_reg)`` and ``0.999`` when the regional
+    block itself already sits at or above ``0.98``.
+    """
+    rho_a = _spectral_radius_nonneg(a_reg)
+    if rho_a >= _RHO_SAM_GUARD:
+        raise ValueError(
+            f"Regional block violates Hawkins-Simon (rho(A_reg)={rho_a:.6f} >= "
+            f"{_RHO_SAM_GUARD}); the household closure cannot be stabilized."
+        )
+    r = target if rho_a < target else 0.5 * (rho_a + _RHO_SAM_GUARD)
+    n = a_reg.shape[0]
+    g_r = v_h @ np.linalg.solve(r * np.eye(n, dtype=np.float64) - a_reg, c_h)
+    rho_g = _spectral_radius_nonneg(np.maximum(g_r, 0.0))
+    if rho_g <= 0.0:
+        return 1.0
+    return float(min(1.0, r / rho_g))
+
+
 def build_closed_sam_system(model: RegionalModelData) -> ClosedSAMSystem:
     """Build and invert the ``(402 + 9) x (402 + 9)`` closed regional SAM matrix.
 
@@ -245,6 +279,9 @@ def build_closed_sam_system(model: RegionalModelData) -> ClosedSAMSystem:
       ``C_H[i, h] = (RPC[i] * pce_share[i]) * gross_pce_propensity[h]``.
 
     Verifies the Hawkins-Simon stability condition ``rho(A_SAM) < 1.0`` before inversion.
+    If ``rho(A_SAM) >= 0.999``, ``C_H`` is rescaled by the exact factor that places
+    ``rho(A_SAM)`` at a stable target (see ``_household_closure_scale``); a regional block
+    with ``rho(A_reg) >= 0.999`` cannot be stabilized this way and raises ``ValueError``.
     """
     hh = compute_9bracket_household_closure(model)
     n = len(model.codes)
@@ -262,11 +299,16 @@ def build_closed_sam_system(model: RegionalModelData) -> ClosedSAMSystem:
     a_sam[:n, n:] = np.outer(model.regional_pce_vector, hh.gross_pce_propensity)
 
     rho_sam = _spectral_radius_nonneg(a_sam)
-    if rho_sam >= 0.999:
-        # Defensive stability guard (empirical US counties/states have rho_sam ~ 0.30-0.65)
-        scale = 0.98 / rho_sam
-        a_sam[:n, n:] *= scale
+    if rho_sam >= _RHO_SAM_GUARD:
+        # Defensive stability guard (empirical US counties/states have rho_sam ~ 0.30-0.65).
+        # rho(A_SAM) is not linear in C_H, so scaling C_H by 0.98 / rho_sam can leave the
+        # closed system unstable; use the exact Schur-complement scale instead.
+        a_sam[:n, n:] *= _household_closure_scale(model.A_reg, a_sam[n:, :n], a_sam[:n, n:])
         rho_sam = _spectral_radius_nonneg(a_sam)
+        if rho_sam >= 1.0:
+            raise ValueError(
+                f"Closed SAM violates Hawkins-Simon after rescaling (rho(A_SAM)={rho_sam:.6f})."
+            )
 
     eye = np.eye(dim, dtype=np.float64)
     m_sam = np.linalg.solve(eye - a_sam, eye)
